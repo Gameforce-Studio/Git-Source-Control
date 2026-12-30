@@ -9,6 +9,8 @@
 #include "ISourceControlProvider.h"
 #include "ISourceControlOperation.h"
 
+namespace GitSourceControlUtils { struct FGitBackgroundStatusCache; }
+
 /**
  *
  */
@@ -29,6 +31,7 @@ public:
 private:
 	FRunnableThread* Thread;
 	FEvent* StopEvent;
-	bool bRunThread;
-	bool bRefreshSpawned;
+	TAtomic<bool> bRunThread{true};
+	TAtomic<bool> bRefreshSpawned{false};
+	TSharedPtr<GitSourceControlUtils::FGitBackgroundStatusCache, ESPMode::ThreadSafe> StatusCache;
 };

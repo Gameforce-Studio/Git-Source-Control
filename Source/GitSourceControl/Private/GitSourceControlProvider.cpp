@@ -10,6 +10,7 @@
 #include "Misc/Paths.h"
 #include "Misc/QueuedThreadPool.h"
 #include "GitSourceControlCommand.h"
+#include "GitSourceControlOperations.h"
 #include "ISourceControlModule.h"
 #include "GitSourceControlModule.h"
 #include "GitSourceControlProjectSettings.h"
@@ -257,6 +258,7 @@ int32 FGitSourceControlProvider::GetNumLastErrors() const
 void FGitSourceControlProvider::Close()
 {
 	// clear the cache
+	++ForegroundStatusGeneration;
 	StateCache.Empty();
 #if ENGINE_MAJOR_VERSION == 5
 	ChangelistsStateCache.Empty();
@@ -727,8 +729,14 @@ void FGitSourceControlProvider::RegisterWorker( const FName& InName, const FGetG
 	WorkersMap.Add( InName, InDelegate );
 }
 
-void FGitSourceControlProvider::OutputCommandMessages(const FGitSourceControlCommand& InCommand) const
+void FGitSourceControlProvider::OutputCommandMessages(const FGitSourceControlCommand& InCommand)
 {
+	// Foreground operations can publish an intermediate state even if the next poll
+	// sees the same Git status as the previous one.
+	if (InCommand.Operation->GetName() != "Fetch" || !StaticCastSharedRef<FGitFetch>(InCommand.Operation)->BackgroundStatusCache.IsValid())
+	{
+		++ForegroundStatusGeneration;
+	}
 	LogGitMessages(InCommand.ResultInfo.InfoMessages, InCommand.ResultInfo.ErrorMessages);
 	if (!InCommand.bCommandSuccessful && !InCommand.IsCanceled() && InCommand.ResultInfo.ErrorMessages.Num() == 0)
 	{
@@ -1065,10 +1073,23 @@ TArray<FString> FGitSourceControlProvider::GetRemoteBranches() const
 
 bool FGitSourceControlProvider::RefreshBranchInfo()
 {
+	return RefreshBranchInfo(nullptr);
+}
+
+bool FGitSourceControlProvider::RefreshBranchInfo(GitSourceControlUtils::FGitBranchInfo* OutInfo)
+{
 	GitSourceControlUtils::FGitBranchInfo Info;
-	if (!GitSourceControlUtils::GetBranchInfo(PathToGitBinary, PathToRepositoryRoot, Info))
+	if (!GitSourceControlUtils::GetBranchInfo(PathToGitBinary, PathToRepositoryRoot, Info, OutInfo != nullptr))
 	{
 		return false;
+	}
+	if (OutInfo)
+	{
+		OutInfo->CurrentBranch = Info.CurrentBranch;
+		OutInfo->UpstreamBranch = Info.UpstreamBranch;
+		OutInfo->UpstreamRef = MoveTemp(Info.UpstreamRef);
+		OutInfo->HeadCommit = MoveTemp(Info.HeadCommit);
+		OutInfo->RefCommits = MoveTemp(Info.RefCommits);
 	}
 
 	bool bLostUpstream;

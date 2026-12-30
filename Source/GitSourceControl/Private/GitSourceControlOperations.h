@@ -11,6 +11,8 @@
 
 #include "ISourceControlOperation.h"
 
+namespace GitSourceControlUtils { struct FGitBackgroundStatusCache; }
+
 /**
  * Internal operation used to fetch from remote
  */
@@ -23,6 +25,7 @@ public:
 	virtual FText GetInProgressString() const override;
 
 	bool bUpdateStatus = false;
+	TSharedPtr<GitSourceControlUtils::FGitBackgroundStatusCache, ESPMode::ThreadSafe> BackgroundStatusCache;
 };
 
 /** Called when first activated on a project, and then at project load time.

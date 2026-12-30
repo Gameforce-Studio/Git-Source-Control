@@ -153,13 +153,17 @@ struct FGitBranchInfo
 	FString DefaultRemoteBranch;
 	/** All remote branches, without symbolic references such as origin/HEAD */
 	TArray<FString> RemoteBranches;
+	/** Commit IDs used by the background refresh, when requested. */
+	FString HeadCommit;
+	FString UpstreamRef;
+	TMap<FString, FString> RefCommits;
 };
 
 /**
  * Get the current branch, its upstream, and all remote branches known to the local repository
  * @returns false if the current branch could not be read
  */
-bool GetBranchInfo(const FString& InPathToGitBinary, const FString& InRepositoryRoot, FGitBranchInfo& OutInfo);
+bool GetBranchInfo(const FString& InPathToGitBinary, const FString& InRepositoryRoot, FGitBranchInfo& OutInfo, bool bIncludeCommits = false);
 
 /**
  * Get Git current commit details
@@ -268,6 +272,22 @@ void CheckRemote(const FString& InPathToGitBinary, const FString& InRepositoryRo
  */
 bool RunUpdateStatus(const FString& InPathToGitBinary, const FString& InRepositoryRoot, const bool InUsingLfsLocking, const TArray<FString>& InFiles,
 					 TArray<FString>& OutErrorMessages, TMap<FString, FGitSourceControlState>& OutStates, EStatusRefreshScope InScope = EStatusRefreshScope::Project);
+
+/** The last status inputs and branch comparison owned by one background runner. */
+struct FGitBackgroundStatusCache
+{
+	FString RepositoryRoot;
+	FString WorktreeStatus;
+	FString RefSnapshot;
+	FString LockUser;
+	TMap<FString, FString> Locks;
+	TMap<FString, FString> NewerFiles;
+	int64 ForegroundGeneration = -1;
+	bool bLfsLocking = false;
+};
+
+bool RunBackgroundUpdateStatus(FGitSourceControlCommand& InCommand, const TMap<FString, FString>& InLocks,
+	FGitBackgroundStatusCache& InOutCache, TMap<FString, FGitSourceControlState>& OutStates);
 
 #if ENGINE_MAJOR_VERSION == 5
 /**

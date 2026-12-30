@@ -16,6 +16,7 @@ class FGitSourceControlChangelistState;
 class FGitSourceControlState;
 
 class FGitSourceControlCommand;
+namespace GitSourceControlUtils { struct FGitBranchInfo; }
 
 DECLARE_DELEGATE_RetVal(FGitSourceControlWorkerRef, FGetGitSourceControlWorker)
 
@@ -232,6 +233,9 @@ public:
 	 * @returns false if the current branch could not be read
 	 */
 	bool RefreshBranchInfo();
+	bool RefreshBranchInfo(GitSourceControlUtils::FGitBranchInfo* OutInfo);
+
+	int64 GetForegroundStatusGeneration() const { return ForegroundStatusGeneration.Load(); }
 
 	/** Apply the status branches from the project settings. Must be called from the game thread. */
 	void UpdateStatusBranchSettings();
@@ -272,7 +276,7 @@ private:
 	ECommandResult::Type IssueCommand(class FGitSourceControlCommand& InCommand, const bool bSynchronous = false );
 
 	/** Output any messages this command holds */
-	void OutputCommandMessages(const class FGitSourceControlCommand& InCommand) const;
+	void OutputCommandMessages(const class FGitSourceControlCommand& InCommand);
 
 	/** Update repository status on Connect and UpdateStatus operations */
 	void UpdateRepositoryStatus(const class FGitSourceControlCommand& InCommand);
@@ -339,6 +343,7 @@ private:
 
 	/** State cache */
 	TMap<FString, TSharedRef<class FGitSourceControlState, ESPMode::ThreadSafe> > StateCache;
+	TAtomic<int64> ForegroundStatusGeneration{0};
 #if ENGINE_MAJOR_VERSION == 5
 	TMap<FGitSourceControlChangelist, TSharedRef<class FGitSourceControlChangelistState, ESPMode::ThreadSafe> > ChangelistsStateCache;
 	bool ApplyPendingChangelistStates();

@@ -913,13 +913,16 @@ bool GetRemoteBranchName(const FString& InPathToGitBinary, const FString& InRepo
 	return bResults;
 }
 
-bool GetBranchInfo(const FString& InPathToGitBinary, const FString& InRepositoryRoot, FGitBranchInfo& OutInfo)
+bool GetBranchInfo(const FString& InPathToGitBinary, const FString& InRepositoryRoot, FGitBranchInfo& OutInfo, bool bIncludeCommits)
 {
 	static const FString LocalPrefix(TEXT("refs/heads/"));
 	static const FString RemotePrefix(TEXT("refs/remotes/"));
 
 	// A single command gives us everything. Reference names cannot contain spaces, so they are safe as separators.
-	const TArray<FString> Parameters{TEXT("--format=\"%(HEAD)%(refname) %(symref) %(upstream)\""), TEXT("refs/heads"), TEXT("refs/remotes")};
+	const TCHAR* Format = bIncludeCommits
+		? TEXT("--format=\"%(HEAD)%(refname) %(symref) %(upstream) %(objectname)\"")
+		: TEXT("--format=\"%(HEAD)%(refname) %(symref) %(upstream)\"");
+	const TArray<FString> Parameters{Format, TEXT("refs/heads"), TEXT("refs/remotes")};
 	TArray<FString> Results;
 	TArray<FString> ErrorMessages;
 	if (!RunCommand(TEXT("for-each-ref"), InPathToGitBinary, InRepositoryRoot, Parameters, FGitSourceControlModule::GetEmptyStringArray(), Results, ErrorMessages))
@@ -941,6 +944,10 @@ bool GetBranchInfo(const FString& InPathToGitBinary, const FString& InRepository
 
 		const FString& Reference = Fields[0];
 		const FString SymbolicTarget = Fields.IsValidIndex(1) ? Fields[1] : FString();
+		if (bIncludeCommits && Fields.IsValidIndex(3))
+		{
+			OutInfo.RefCommits.Add(Reference, Fields[3]);
+		}
 		References.Add(Reference);
 		if (Reference.StartsWith(LocalPrefix, ESearchCase::CaseSensitive))
 		{
@@ -948,6 +955,10 @@ bool GetBranchInfo(const FString& InPathToGitBinary, const FString& InRepository
 			{
 				OutInfo.CurrentBranch = Reference.RightChop(LocalPrefix.Len());
 				Upstream = Fields.IsValidIndex(2) ? Fields[2] : FString();
+				if (bIncludeCommits && Fields.IsValidIndex(3))
+				{
+					OutInfo.HeadCommit = Fields[3];
+				}
 			}
 		}
 		else if (SymbolicTarget.IsEmpty())
@@ -963,6 +974,7 @@ bool GetBranchInfo(const FString& InPathToGitBinary, const FString& InRepository
 	// The configured upstream may have been deleted from the remote
 	if (References.Contains(Upstream))
 	{
+		OutInfo.UpstreamRef = Upstream;
 		OutInfo.UpstreamBranch = Upstream.StartsWith(RemotePrefix, ESearchCase::CaseSensitive) ? Upstream.RightChop(RemotePrefix.Len()) : Upstream.RightChop(LocalPrefix.Len());
 	}
 
@@ -981,7 +993,19 @@ bool GetBranchInfo(const FString& InPathToGitBinary, const FString& InRepository
 	}
 
 	// Detached HEAD, or a new repository without commits
-	return !OutInfo.CurrentBranch.IsEmpty() || GetBranchName(InPathToGitBinary, InRepositoryRoot, OutInfo.CurrentBranch);
+	if (OutInfo.CurrentBranch.IsEmpty())
+	{
+		if (!GetBranchName(InPathToGitBinary, InRepositoryRoot, OutInfo.CurrentBranch))
+		{
+			return false;
+		}
+		if (bIncludeCommits)
+		{
+			FString Summary;
+			GetCommitInfo(InPathToGitBinary, InRepositoryRoot, OutInfo.HeadCommit, Summary);
+		}
+	}
+	return true;
 }
 
 bool GetCommitInfo(const FString& InPathToGitBinary, const FString& InRepositoryRoot, FString& OutCommitId, FString& OutCommitSummary)
@@ -1550,7 +1574,7 @@ R  Content/Textures/T_Perlin_Noise_M.uasset -> Content/Textures/T_Perlin_Noise_M
 !! BasicCode.sln
 */
 static void ParseFileStatusResult(const FString& InPathToGitBinary, const FString& InRepositoryRoot, const bool InUsingLfsLocking, const TSet<FString>& InFiles,
-								  const TMap<FString, FString>& InResults, TMap<FString, FGitSourceControlState>& OutStates)
+								  const TMap<FString, FString>& InResults, TMap<FString, FGitSourceControlState>& OutStates, const TMap<FString, FString>* InLocks)
 {
 	FGitSourceControlModule* GitSourceControl = FGitSourceControlModule::GetThreadSafe();
 	if (!GitSourceControl)
@@ -1560,9 +1584,10 @@ static void ParseFileStatusResult(const FString& InPathToGitBinary, const FStrin
 	FGitSourceControlProvider& Provider = GitSourceControl->GetProvider();
 	const FString& LfsUserName = Provider.GetLockUser();
 
-	TMap<FString, FString> LockedFiles;
+	TMap<FString, FString> QueriedLocks;
+	const TMap<FString, FString>& LockedFiles = InLocks ? *InLocks : QueriedLocks;
 	TMap<FString, FString> Results = InResults;
-	bool bCheckedLockedFiles = false;
+	bool bCheckedLockedFiles = InLocks != nullptr;
 
 	FString Result;
 
@@ -1624,7 +1649,7 @@ static void ParseFileStatusResult(const FString& InPathToGitBinary, const FStrin
 				{
 					bCheckedLockedFiles = true;
 					TArray<FString> ErrorMessages;
-					GetAllLocks(InRepositoryRoot, InPathToGitBinary, ErrorMessages, LockedFiles);
+					GetAllLocks(InRepositoryRoot, InPathToGitBinary, ErrorMessages, QueriedLocks);
 					LogGitMessages(FGitSourceControlModule::GetEmptyStringArray(), ErrorMessages);
 				}
 				if (LockedFiles.Contains(File))
@@ -1665,9 +1690,10 @@ static void ParseFileStatusResult(const FString& InPathToGitBinary, const FStrin
 	ParseDirectoryStatusResult(InUsingLfsLocking, Results, OutStates);
 }
 
-void ParseStatusResults(const FString& InPathToGitBinary, const FString& InRepositoryRoot, const bool InUsingLfsLocking, const TArray<FString>& InFiles,
-							   const TMap<FString, FString>& InResults, TMap<FString, FGitSourceControlState>& OutStates)
+static bool ParseStatusResultsWithLocks(const FString& InPathToGitBinary, const FString& InRepositoryRoot, const bool InUsingLfsLocking, const TArray<FString>& InFiles,
+	const TMap<FString, FString>& InResults, TMap<FString, FGitSourceControlState>& OutStates, const TMap<FString, FString>* InLocks)
 {
+	bool bComplete = true;
 	TSet<FString> Files;
 	for (const auto& File : InFiles)
 	{
@@ -1675,6 +1701,7 @@ void ParseStatusResults(const FString& InPathToGitBinary, const FString& InRepos
 		{
 			TArray<FString> DirectoryFiles;
 			const bool bResult = ListFilesInDirectoryRecurse(InPathToGitBinary, InRepositoryRoot, File, DirectoryFiles);
+			bComplete &= bResult;
 			if (bResult)
 			{
 				for (const auto& InnerFile : DirectoryFiles)
@@ -1688,11 +1715,19 @@ void ParseStatusResults(const FString& InPathToGitBinary, const FString& InRepos
 			Files.Add(File);
 		}
 	}
-	ParseFileStatusResult(InPathToGitBinary, InRepositoryRoot, InUsingLfsLocking, Files, InResults, OutStates);
+	ParseFileStatusResult(InPathToGitBinary, InRepositoryRoot, InUsingLfsLocking, Files, InResults, OutStates, InLocks);
+	return bComplete;
 }
 
-void CheckRemote(const FString& InPathToGitBinary, const FString& InRepositoryRoot, const TArray<FString>& Files,
-				 TArray<FString>& OutErrorMessages, TMap<FString, FGitSourceControlState>& OutStates, EStatusRefreshScope InScope)
+void ParseStatusResults(const FString& InPathToGitBinary, const FString& InRepositoryRoot, const bool InUsingLfsLocking, const TArray<FString>& InFiles,
+	const TMap<FString, FString>& InResults, TMap<FString, FGitSourceControlState>& OutStates)
+{
+	ParseStatusResultsWithLocks(InPathToGitBinary, InRepositoryRoot, InUsingLfsLocking, InFiles, InResults, OutStates, nullptr);
+}
+
+static bool CompareStatusBranches(const FString& InPathToGitBinary, const FString& InRepositoryRoot, const TArray<FString>& Files,
+	EStatusRefreshScope InScope, const FString& CurrentBranchName, const TArray<FString>& StatusBranches,
+	const FString& Head, const TMap<FString, FString>& BranchCommits, TArray<FString>& OutErrorMessages, TMap<FString, FString>& NewerFiles)
 {
 	// We can obtain a list of files that were modified between our remote branches and HEAD. Assumes that fetch has been run to get accurate info.
 	const bool bProjectRefresh = InScope == EStatusRefreshScope::Project;
@@ -1705,31 +1740,15 @@ void CheckRemote(const FString& InPathToGitBinary, const FString& InRepositoryRo
 		: Files.FilterByPredicate(IsFileLFSLockable);
 	if (FilesToDiff.Num() == 0)
 	{
-		return;
+		return true;
 	}
 
-	// Gather valid remote branches
 	FGitSourceControlModule* GitSourceControl = FGitSourceControlModule::GetThreadSafe();
 	if (!GitSourceControl)
 	{
-		return;
+		return false;
 	}
 	FGitSourceControlProvider& Provider = GitSourceControl->GetProvider();
-	TArray<FString> StatusBranches;
-	// The current branch's remote.
-	FString CurrentBranchName;
-	if (FPaths::IsSamePath(InRepositoryRoot, Provider.GetPathToRepositoryRoot()))
-	{
-		// The branch may have been switched, or branches fetched or pruned, since the last update.
-		Provider.RefreshBranchInfo();
-		StatusBranches = Provider.GetStatusBranchNames();
-		CurrentBranchName = Provider.GetRemoteBranchName();
-	}
-	else
-	{
-		// Submodules have their own branches, so the status branches of the project do not apply to them.
-		GetRemoteBranchName(InPathToGitBinary, InRepositoryRoot, CurrentBranchName);
-	}
 
 	TSet<FString> BranchesToDiff{ StatusBranches };
 
@@ -1740,56 +1759,44 @@ void CheckRemote(const FString& InPathToGitBinary, const FString& InRepositoryRo
 		BranchesToDiff.Add(CurrentBranchName);
 	}
 
-	if (!BranchesToDiff.Num())
-	{
-		return;
-	}
-
 	TArray<FString> ErrorMessages;
 
 	TArray<FString> LogResults;
 	TArray<FString> DiffResults;
 	TArray<FString> Intersection;
 
-	TMap<FString, FString> NewerFiles;
+	bool bSucceeded = true;
 
 	// Focused comparisons treat filenames literally and account for both paths of a rename.
 	const TCHAR* LogCommand = bProjectRefresh ? TEXT("-c core.quotepath=false log") : TEXT("-c core.quotepath=false --literal-pathspecs log --no-renames");
 	const TCHAR* DiffCommand = bProjectRefresh ? TEXT("-c core.quotepath=false diff") : TEXT("-c core.quotepath=false --literal-pathspecs diff");
 	TArray<FString> ParametersLog{TEXT("--pretty="), TEXT("--name-only"), TEXT(""), TEXT("--")};
-	for (auto& Branch : BranchesToDiff)
+	for (const FString& Branch : BranchesToDiff)
 	{
-		bool bCurrentBranch;
-		if (bDiffAgainstRemoteCurrent && Branch.Equals(CurrentBranchName))
-		{
-			bCurrentBranch = true;
-		}
-		else
-		{
-			bCurrentBranch = false;
-		}
-		// empty defaults to HEAD
-		// .. means commits in the right that are not in the left
-		ParametersLog[2] = FString::Printf(TEXT("..%s"), *Branch);
+		const bool bCurrentBranch = Branch.Equals(CurrentBranchName);
+		const FString* Commit = BranchCommits.Find(Branch);
+		const FString& Revision = Commit ? *Commit : Branch;
+		ParametersLog[2] = FString::Printf(TEXT("%s..%s"), *Head, *Revision);
 
 		const bool bResultLog = RunCommand(LogCommand, InPathToGitBinary, InRepositoryRoot, ParametersLog, FilesToDiff, LogResults, ErrorMessages);
+		bSucceeded &= bResultLog;
 		if (bResultLog)
 		{
 			if (LogResults.Num() > 0)
 			{
 				// Ignore files which were changed on the branch but have since been reverted there.
-				TArray<FString> ChangedParameters{ TEXT("--name-only"), FString::Printf(TEXT("...%s"), *Branch), TEXT("--") };
+				TArray<FString> ChangedParameters{ TEXT("--name-only"), FString::Printf(TEXT("%s...%s"), *Head, *Revision), TEXT("--") };
 				if (!bProjectRefresh)
 				{
 					ChangedParameters.Insert(TEXT("--no-renames"), 0);
 				}
-				RunCommand(DiffCommand, InPathToGitBinary, InRepositoryRoot, ChangedParameters, FilesToDiff, DiffResults, ErrorMessages);
+				bSucceeded &= RunCommand(DiffCommand, InPathToGitBinary, InRepositoryRoot, ChangedParameters, FilesToDiff, DiffResults, ErrorMessages);
 
 				// Ignore files which are already identical in HEAD, such as after a squash merge or a cherry-pick.
 				// Paths are compared one to one, so a rename must not hide the old path.
 				TArray<FString> DifferentResults;
-				const TArray<FString> DifferentParameters{ TEXT("--name-only"), TEXT("--no-renames"), TEXT("HEAD"), Branch, TEXT("--") };
-				RunCommand(DiffCommand, InPathToGitBinary, InRepositoryRoot, DifferentParameters, FilesToDiff, DifferentResults, ErrorMessages);
+				const TArray<FString> DifferentParameters{ TEXT("--name-only"), TEXT("--no-renames"), Head, Revision, TEXT("--") };
+				bSucceeded &= RunCommand(DiffCommand, InPathToGitBinary, InRepositoryRoot, DifferentParameters, FilesToDiff, DifferentResults, ErrorMessages);
 
 				const TSet<FString> LoggedFiles{ LogResults };
 				const TSet<FString> DifferentFiles{ DifferentResults };
@@ -1826,7 +1833,12 @@ void CheckRemote(const FString& InPathToGitBinary, const FString& InRepositoryRo
 		DiffResults.Reset();
 		Intersection.Reset();
 	}
+	OutErrorMessages.Append(ErrorMessages);
+	return bSucceeded;
+}
 
+static void ApplyRemoteStatus(const FString& CurrentBranchName, const TMap<FString, FString>& NewerFiles, TMap<FString, FGitSourceControlState>& OutStates)
+{
 	for (const auto& NewFile : NewerFiles)
 	{
 		if (FGitSourceControlState* FileState = OutStates.Find(NewFile.Key))
@@ -1835,8 +1847,38 @@ void CheckRemote(const FString& InPathToGitBinary, const FString& InRepositoryRo
 			FileState->State.HeadBranch = NewFile.Value;
 		}
 	}
+}
 
-	OutErrorMessages.Append(ErrorMessages);
+void CheckRemote(const FString& InPathToGitBinary, const FString& InRepositoryRoot, const TArray<FString>& Files,
+	TArray<FString>& OutErrorMessages, TMap<FString, FGitSourceControlState>& OutStates, EStatusRefreshScope InScope)
+{
+	if (InScope == EStatusRefreshScope::RequestedFiles && !Files.ContainsByPredicate(IsFileLFSLockable))
+	{
+		return;
+	}
+	FGitSourceControlModule* GitSourceControl = FGitSourceControlModule::GetThreadSafe();
+	if (!GitSourceControl)
+	{
+		return;
+	}
+	FGitSourceControlProvider& Provider = GitSourceControl->GetProvider();
+	TArray<FString> StatusBranches;
+	FString CurrentBranchName;
+	if (FPaths::IsSamePath(InRepositoryRoot, Provider.GetPathToRepositoryRoot()))
+	{
+		Provider.RefreshBranchInfo();
+		StatusBranches = Provider.GetStatusBranchNames();
+		CurrentBranchName = Provider.GetRemoteBranchName();
+	}
+	else
+	{
+		// Submodules have their own upstreams and do not use the project's status branches.
+		GetRemoteBranchName(InPathToGitBinary, InRepositoryRoot, CurrentBranchName);
+	}
+	TMap<FString, FString> NewerFiles;
+	CompareStatusBranches(InPathToGitBinary, InRepositoryRoot, Files, InScope, CurrentBranchName, StatusBranches,
+		TEXT("HEAD"), {}, OutErrorMessages, NewerFiles);
+	ApplyRemoteStatus(CurrentBranchName, NewerFiles, OutStates);
 }
 
 const FTimespan CacheLimit = FTimespan::FromSeconds(30);
@@ -1955,7 +1997,38 @@ void GetLockedFiles(const TArray<FString>& InFiles, TArray<FString>& OutFiles)
 	}
 }
 
+static bool ReadProjectStatus(const FString& InPathToGitBinary, const FString& InRepositoryRoot, const TArray<FString>& InPaths,
+	TArray<FString>& OutResults, TArray<FString>& OutErrorMessages)
+{
+	const TArray<FString> Parameters{TEXT("--porcelain"), TEXT("--untracked-files=all"), TEXT("--")};
+	return RunCommand(TEXT("-c core.quotepath=false --no-optional-locks status"), InPathToGitBinary, InRepositoryRoot, Parameters, InPaths, OutResults, OutErrorMessages);
+}
+
 #if ENGINE_MAJOR_VERSION == 5
+static FThreadSafeCounter64 ChangelistRequests;
+
+static void QueueChangelistStatus(FGitSourceControlProvider& Provider, int64 RequestId, const FString& RepositoryRoot, const TArray<FString>& Results)
+{
+	TMap<FString, FGitState> States;
+	for (const FString& Result : Results)
+	{
+		const FString RelativePath = FilenameFromGitStatus(Result);
+		if (RelativePath.IsEmpty())
+		{
+			continue;
+		}
+
+		const FGitStatusParser Status(Result);
+		if (Status.TreeState != ETreeState::Ignored)
+		{
+			FGitState& State = States.FindOrAdd(FPaths::ConvertRelativePathToFull(RepositoryRoot, RelativePath));
+			State.FileState = Status.FileState;
+			State.TreeState = Status.TreeState;
+		}
+	}
+	Provider.QueueChangelistStates(RequestId, MoveTemp(States));
+}
+
 bool UpdateChangelistStateByCommand(TArray<FString>& OutErrorMessages)
 {
 	FGitSourceControlModule* GitSourceControl = FGitSourceControlModule::GetThreadSafe();
@@ -1980,36 +2053,31 @@ bool UpdateChangelistStateByCommand(TArray<FString>& OutErrorMessages)
 		return false;
 	}
 
-	static FThreadSafeCounter64 ChangelistRequests;
 	const int64 RequestId = ChangelistRequests.Increment();
-	const TArray<FString> Parameters{TEXT("--porcelain"), TEXT("--untracked-files=all"), TEXT("--")};
 	TArray<FString> Results;
-	if (!RunCommand(TEXT("-c core.quotepath=false --no-optional-locks status"), Provider.GetGitBinaryPath(), RepositoryRoot, Parameters, Paths, Results, OutErrorMessages))
+	if (!ReadProjectStatus(Provider.GetGitBinaryPath(), RepositoryRoot, Paths, Results, OutErrorMessages))
 	{
 		return false;
 	}
 
-	TMap<FString, FGitState> States;
-	for (const FString& Result : Results)
-	{
-		const FString RelativePath = FilenameFromGitStatus(Result);
-		if (RelativePath.IsEmpty())
-		{
-			continue;
-		}
-
-		const FGitStatusParser Status(Result);
-		if (Status.TreeState != ETreeState::Ignored)
-		{
-			FGitState& State = States.FindOrAdd(FPaths::ConvertRelativePathToFull(RepositoryRoot, RelativePath));
-			State.FileState = Status.FileState;
-			State.TreeState = Status.TreeState;
-		}
-	}
-	Provider.QueueChangelistStates(RequestId, MoveTemp(States));
+	QueueChangelistStatus(Provider, RequestId, RepositoryRoot, Results);
 	return true;
 }
 #endif
+
+static TMap<FString, FString> IndexStatusByPath(const FString& RepositoryRoot, const TArray<FString>& Results)
+{
+	TMap<FString, FString> ResultsMap;
+	for (const FString& Result : Results)
+	{
+		const FString RelativeFilename = FilenameFromGitStatus(Result);
+		if (!RelativeFilename.IsEmpty())
+		{
+			ResultsMap.Add(FPaths::ConvertRelativePathToFull(RepositoryRoot, RelativeFilename), Result);
+		}
+	}
+	return ResultsMap;
+}
 
 // Run a batch of Git "status" command to update status of given files and/or directories.
 bool RunUpdateStatus(const FString& InPathToGitBinary, const FString& InRepositoryRoot, const bool InUsingLfsLocking, const TArray<FString>& InFiles,
@@ -2040,18 +2108,9 @@ bool RunUpdateStatus(const FString& InPathToGitBinary, const FString& InReposito
 		? TEXT("-c core.quotepath=false --no-optional-locks status")
 		: TEXT("-c core.quotepath=false --no-optional-locks --literal-pathspecs status");
 	const bool bResult = RunCommand(StatusCommand, InPathToGitBinary, InRepositoryRoot, Parameters, RepoFiles, Results, OutErrorMessages);
-	TMap<FString, FString> ResultsMap;
-	for (const auto& Result : Results)
-	{
-		const FString RelativeFilename = FilenameFromGitStatus(Result);
-		if (!RelativeFilename.IsEmpty())
-		{
-			ResultsMap.Add(FPaths::ConvertRelativePathToFull(InRepositoryRoot, RelativeFilename), Result);
-		}
-	}
 	if (bResult)
 	{
-		ParseStatusResults(InPathToGitBinary, InRepositoryRoot, InUsingLfsLocking, RepoFiles, ResultsMap, OutStates);
+		ParseStatusResults(InPathToGitBinary, InRepositoryRoot, InUsingLfsLocking, RepoFiles, IndexStatusByPath(InRepositoryRoot, Results), OutStates);
 	}
 
 #if ENGINE_MAJOR_VERSION == 5
@@ -2064,6 +2123,151 @@ bool RunUpdateStatus(const FString& InPathToGitBinary, const FString& InReposito
 	CheckRemote(InPathToGitBinary, InRepositoryRoot, RepoFiles, OutErrorMessages, OutStates, InScope);
 
 	return bResult;
+}
+
+static FString SnapshotStatusRefs(const FGitBranchInfo& InInfo, const TArray<FString>& InStatusBranches, TMap<FString, FString>& OutBranchCommits)
+{
+	if (InInfo.HeadCommit.IsEmpty())
+	{
+		return FString();
+	}
+	FString Snapshot = InInfo.HeadCommit + TEXT("\n") + InInfo.UpstreamBranch + TEXT("\n") + InInfo.UpstreamRef;
+	auto AppendRef = [&](const FString& Branch, const FString& Ref)
+	{
+		const FString* Commit = InInfo.RefCommits.Find(Ref);
+		if (!Commit)
+		{
+			return false;
+		}
+		OutBranchCommits.Add(Branch, *Commit);
+		Snapshot += TEXT("\n") + Branch + TEXT("\n") + *Commit;
+		return true;
+	};
+	for (const FString& Branch : InStatusBranches)
+	{
+		if (!AppendRef(Branch, TEXT("refs/remotes/") + Branch))
+		{
+			return FString();
+		}
+	}
+	if (!InInfo.UpstreamBranch.IsEmpty() && !AppendRef(InInfo.UpstreamBranch, InInfo.UpstreamRef))
+	{
+		return FString();
+	}
+	return Snapshot;
+}
+
+static bool AreLocksEqual(const TMap<FString, FString>& Previous, const TMap<FString, FString>& Current)
+{
+	if (Previous.Num() != Current.Num())
+	{
+		return false;
+	}
+	for (const auto& Lock : Current)
+	{
+		const FString* PreviousOwner = Previous.Find(Lock.Key);
+		if (!PreviousOwner || !PreviousOwner->Equals(Lock.Value, ESearchCase::CaseSensitive))
+		{
+			return false;
+		}
+	}
+	return true;
+}
+
+bool RunBackgroundUpdateStatus(FGitSourceControlCommand& InCommand, const TMap<FString, FString>& InLocks,
+	FGitBackgroundStatusCache& InOutCache, TMap<FString, FGitSourceControlState>& OutStates)
+{
+	FGitSourceControlModule* GitSourceControl = FGitSourceControlModule::GetThreadSafe();
+	if (!GitSourceControl)
+	{
+		return false;
+	}
+	FGitSourceControlProvider& Provider = GitSourceControl->GetProvider();
+	const FString& Root = InCommand.PathToRepositoryRoot;
+	const FString& Git = InCommand.PathToGitBinary;
+	const TArray<FString> ProjectPaths = GetSourceControlledAssetPaths();
+	const TArray<FString> Paths = ProjectPaths.FilterByPredicate([&Root](const FString& Path)
+	{
+		return FPaths::IsUnderDirectory(Path, Root) || FPaths::IsSamePath(Path, Root);
+	});
+	if (Paths.Num() == 0 || !FPaths::IsSamePath(Root, Provider.GetPathToRepositoryRoot()))
+	{
+		const bool bSucceeded = RunUpdateStatus(Git, Root, InCommand.bUsingGitLfsLocking, ProjectPaths, InCommand.ResultInfo.ErrorMessages, OutStates);
+		if (bSucceeded)
+		{
+			GetCommitInfo(Git, Root, InCommand.CommitId, InCommand.CommitSummary);
+		}
+		return bSucceeded;
+	}
+
+	if (InOutCache.RepositoryRoot != Root)
+	{
+		InOutCache = FGitBackgroundStatusCache();
+		InOutCache.RepositoryRoot = Root;
+	}
+	const int64 Generation = Provider.GetForegroundStatusGeneration();
+	const FString LockUser = Provider.GetLockUser();
+	TArray<FString>& Errors = InCommand.ResultInfo.ErrorMessages;
+#if ENGINE_MAJOR_VERSION == 5
+	const int64 ChangelistRequest = ChangelistRequests.Increment();
+#endif
+	TArray<FString> Results;
+	if (!ReadProjectStatus(Git, Root, Paths, Results, Errors))
+	{
+		InOutCache.ForegroundGeneration = -1;
+		return false;
+	}
+
+	FGitBranchInfo BranchInfo;
+	const bool bReadRefs = Provider.RefreshBranchInfo(&BranchInfo);
+	const FString Upstream = bReadRefs ? BranchInfo.UpstreamBranch : Provider.GetRemoteBranchName();
+	const TArray<FString> StatusBranches = Provider.GetStatusBranchNames();
+	TMap<FString, FString> BranchCommits;
+	FString RefSnapshot = bReadRefs ? SnapshotStatusRefs(BranchInfo, StatusBranches, BranchCommits) : FString();
+	const bool bSameRefs = !RefSnapshot.IsEmpty() && RefSnapshot.Equals(InOutCache.RefSnapshot, ESearchCase::CaseSensitive);
+	FString WorktreeStatus = FString::Join(Results, TEXT("\n"));
+	if (bSameRefs && Generation == InOutCache.ForegroundGeneration && InCommand.bUsingGitLfsLocking == InOutCache.bLfsLocking
+		&& LockUser.Equals(InOutCache.LockUser, ESearchCase::CaseSensitive) && WorktreeStatus.Equals(InOutCache.WorktreeStatus, ESearchCase::CaseSensitive)
+		&& AreLocksEqual(InOutCache.Locks, InLocks))
+	{
+		return true;
+	}
+
+	const TMap<FString, FString> ResultsByPath = IndexStatusByPath(Root, Results);
+	const bool bComplete = ParseStatusResultsWithLocks(Git, Root, InCommand.bUsingGitLfsLocking, Paths, ResultsByPath, OutStates, &InLocks);
+	if (!bSameRefs)
+	{
+		InOutCache.NewerFiles.Reset();
+		// Compare the exact commits from the snapshot, even if a ref changes during this poll.
+		const FString Head = RefSnapshot.IsEmpty() ? TEXT("HEAD") : BranchInfo.HeadCommit;
+		if (RefSnapshot.IsEmpty())
+		{
+			BranchCommits.Reset();
+		}
+		if (!CompareStatusBranches(Git, Root, Paths, EStatusRefreshScope::Project, Upstream, StatusBranches,
+			Head, BranchCommits, Errors, InOutCache.NewerFiles))
+		{
+			RefSnapshot.Reset();
+		}
+		GetCommitInfo(Git, Root, InCommand.CommitId, InCommand.CommitSummary);
+	}
+	ApplyRemoteStatus(Upstream, InOutCache.NewerFiles, OutStates);
+
+#if ENGINE_MAJOR_VERSION == 5
+	QueueChangelistStatus(Provider, ChangelistRequest, Root, Results);
+#endif
+	// Conflicts can keep the same porcelain status while their index stages change.
+	const bool bHasConflict = Results.ContainsByPredicate([](const FString& Result)
+	{
+		return Result.Len() < 3 || FGitStatusParser(Result).FileState == EFileState::Unmerged;
+	});
+	InOutCache.ForegroundGeneration = bComplete && !bHasConflict ? Generation : -1;
+	InOutCache.WorktreeStatus = MoveTemp(WorktreeStatus);
+	InOutCache.RefSnapshot = MoveTemp(RefSnapshot);
+	InOutCache.bLfsLocking = InCommand.bUsingGitLfsLocking;
+	InOutCache.LockUser = LockUser;
+	InOutCache.Locks = InLocks;
+	return true;
 }
 
 #if ENGINE_MAJOR_VERSION == 5

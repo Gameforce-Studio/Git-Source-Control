@@ -5,13 +5,13 @@
 #include "GitSourceControlModule.h"
 #include "GitSourceControlProvider.h"
 #include "GitSourceControlOperations.h"
+#include "GitSourceControlUtils.h"
 
 #include "Async/Async.h"
 
 FGitSourceControlRunner::FGitSourceControlRunner()
 {
-	bRunThread = true;
-	bRefreshSpawned = false;
+	StatusCache = MakeShared<GitSourceControlUtils::FGitBackgroundStatusCache, ESPMode::ThreadSafe>();
 	StopEvent = FPlatformProcess::GetSynchEventFromPool(true);
 	Thread = FRunnableThread::Create(this, TEXT("GitSourceControlRunner"));
 }
@@ -55,6 +55,7 @@ uint32 FGitSourceControlRunner::Run()
 				FGitSourceControlProvider& Provider = GitSourceControl->GetProvider();
 				TSharedRef<FGitFetch, ESPMode::ThreadSafe> RefreshOperation = ISourceControlOperation::Create<FGitFetch>();
 				RefreshOperation->bUpdateStatus = true;
+				RefreshOperation->BackgroundStatusCache = StatusCache;
 #if ENGINE_MAJOR_VERSION >= 5
 				const ECommandResult::Type Result = Provider.Execute(RefreshOperation, FSourceControlChangelistPtr(), FGitSourceControlModule::GetEmptyStringArray(), EConcurrency::Asynchronous,
 					FSourceControlOperationComplete::CreateRaw(this, &FGitSourceControlRunner::OnSourceControlOperationComplete));
@@ -65,16 +66,9 @@ uint32 FGitSourceControlRunner::Run()
 				return Result;
 				});
 			// Wait for result if not already completed
-			if (bRefreshSpawned && bRunThread)
+			if (bRefreshSpawned && bRunThread && ExecuteResult.Get() != ECommandResult::Succeeded)
 			{
-				// Get the result
-				ECommandResult::Type Result = ExecuteResult.Get();
-				// If still not completed,
-				if (bRefreshSpawned)
-				{
-					// mark failures as done, successes have to complete
-					bRefreshSpawned = Result == ECommandResult::Succeeded;
-				}
+				bRefreshSpawned = false;
 			}
 		}
 	}

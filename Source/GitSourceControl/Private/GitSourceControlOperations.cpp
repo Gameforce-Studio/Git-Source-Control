@@ -751,29 +751,42 @@ FName FGitFetchWorker::GetName() const
 
 bool FGitFetchWorker::Execute(FGitSourceControlCommand& InCommand)
 {
-	InCommand.bCommandSuccessful = GitSourceControlUtils::FetchRemote(InCommand.PathToGitBinary, InCommand.PathToRepositoryRoot, InCommand.bUsingGitLfsLocking,
+	check(InCommand.Operation->GetName() == GetName());
+	TSharedRef<FGitFetch, ESPMode::ThreadSafe> Operation = StaticCastSharedRef<FGitFetch>(InCommand.Operation);
+	const bool bBackground = Operation->bUpdateStatus && Operation->BackgroundStatusCache.IsValid();
+	TMap<FString, FString> Locks;
+	if (bBackground && InCommand.bUsingGitLfsLocking)
+	{
+		GitSourceControlUtils::GetAllLocks(InCommand.PathToRepositoryRoot, InCommand.PathToGitBinary, InCommand.ResultInfo.ErrorMessages, Locks, true);
+	}
+	InCommand.bCommandSuccessful = GitSourceControlUtils::FetchRemote(InCommand.PathToGitBinary, InCommand.PathToRepositoryRoot, InCommand.bUsingGitLfsLocking && !bBackground,
 																	  InCommand.ResultInfo.InfoMessages, InCommand.ResultInfo.ErrorMessages);
 	if (!InCommand.bCommandSuccessful)
 	{
 		return false;
 	}
 
-	check(InCommand.Operation->GetName() == GetName());
-	TSharedRef<FGitFetch, ESPMode::ThreadSafe> Operation = StaticCastSharedRef<FGitFetch>(InCommand.Operation);
-
 	if (Operation->bUpdateStatus)
 	{
-		// Now update the status of all our files
-		const TArray<FString> ProjectDirs = GitSourceControlUtils::GetSourceControlledAssetPaths();
-
 		TMap<FString, FGitSourceControlState> UpdatedStates;
-		InCommand.bCommandSuccessful = GitSourceControlUtils::RunUpdateStatus(InCommand.PathToGitBinary, InCommand.PathToRepositoryRoot, InCommand.bUsingGitLfsLocking,
-																			  ProjectDirs, InCommand.ResultInfo.ErrorMessages, UpdatedStates);
+		if (bBackground)
+		{
+			InCommand.bCommandSuccessful = GitSourceControlUtils::RunBackgroundUpdateStatus(InCommand, Locks, *Operation->BackgroundStatusCache, UpdatedStates);
+		}
+		else
+		{
+			const TArray<FString> ProjectDirs = GitSourceControlUtils::GetSourceControlledAssetPaths();
+			InCommand.bCommandSuccessful = GitSourceControlUtils::RunUpdateStatus(InCommand.PathToGitBinary, InCommand.PathToRepositoryRoot, InCommand.bUsingGitLfsLocking,
+				ProjectDirs, InCommand.ResultInfo.ErrorMessages, UpdatedStates);
+		}
 		GitSourceControlUtils::RemoveRedundantErrors(InCommand, TEXT("' is outside repository"));
 		if (InCommand.bCommandSuccessful)
 		{
 			GitSourceControlUtils::CollectNewStates(UpdatedStates, States);
-			GitSourceControlUtils::GetCommitInfo(InCommand.PathToGitBinary, InCommand.PathToRepositoryRoot, InCommand.CommitId, InCommand.CommitSummary);
+			if (!bBackground)
+			{
+				GitSourceControlUtils::GetCommitInfo(InCommand.PathToGitBinary, InCommand.PathToRepositoryRoot, InCommand.CommitId, InCommand.CommitSummary);
+			}
 		}
 	}
 
@@ -782,7 +795,7 @@ bool FGitFetchWorker::Execute(FGitSourceControlCommand& InCommand)
 
 bool FGitFetchWorker::UpdateStates() const
 {
-	return GitSourceControlUtils::UpdateCachedStates(States);
+	return GitSourceControlUtils::UpdateCachedStates(States, true);
 }
 
 FName FGitUpdateStatusWorker::GetName() const
