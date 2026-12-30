@@ -215,14 +215,26 @@ public:
 
 	bool RemoveFileFromIgnoreForceCache(const FString& Filename);
 
-	const FString& GetBranchName() const
-	{
-		return BranchName;
-	}
+	/** Name of the current local branch, as of the last status update */
+	FString GetBranchName() const;
 
-	const FString& GetRemoteBranchName() const { return RemoteBranchName; }
+	/** Name of the upstream of the current branch, or empty if it has none, as of the last status update */
+	FString GetRemoteBranchName() const;
 
+	/** Existing remote branches to check for newer files, least stable first. Does not run Git. */
 	TArray<FString> GetStatusBranchNames() const;
+
+	/** All remote branches known to the local repository, as of the last status update. Does not run Git. */
+	TArray<FString> GetRemoteBranches() const;
+
+	/**
+	 * Read the current branch, its upstream and the remote branches from Git. Can be called from any thread.
+	 * @returns false if the current branch could not be read
+	 */
+	bool RefreshBranchInfo();
+
+	/** Apply the status branches from the project settings. Must be called from the game thread. */
+	void UpdateStatusBranchSettings();
 	
 	/** Indicates editor binaries are to be updated upon next sync */
 	bool bPendingRestart;
@@ -277,11 +289,44 @@ private:
 	/** Git config user.email (from local repository, else globally) */
 	FString UserEmail;
 
+	/** Guards all of the branch information below, which is used by both the game thread and the command threads */
+	mutable FCriticalSection BranchInfoLock;
+
 	/** Name of the current branch */
 	FString BranchName;
 
 	/** Name of the current remote branch */
 	FString RemoteBranchName;
+
+	/** All remote branches, without symbolic references such as origin/HEAD */
+	TArray<FString> RemoteBranches;
+
+	/** Default branch of the origin remote */
+	FString DefaultRemoteBranch;
+
+	/** Has the branch information been read from Git yet? */
+	bool bBranchInfoLoaded = false;
+
+	/** Status branch names or patterns from the project settings. These take priority over the registered ones. */
+	TArray<FString> ConfiguredStatusBranches;
+
+	/** Status branch names or patterns from RegisterStateBranches() */
+	TArray<FString> RegisteredStatusBranches;
+
+	/** Use the default remote branch if there are no configured or registered status branches? */
+	bool bUseDefaultStatusBranch = false;
+
+	/** Existing remote branches which match the status branch names or patterns */
+	TArray<FString> StatusBranches;
+
+	/** Status branch names or patterns which match no remote branch, kept to only warn once about each */
+	TArray<FString> MissingStatusBranches;
+
+	/** Match the status branch names or patterns to the remote branches. Returns true if the status branches changed. */
+	bool ResolveStatusBranches();
+
+	/** Resolve the status branches and update the file states if they changed */
+	void ApplyStatusBranches();
 
 	/** URL of the "origin" default remote server */
 	FString RemoteUrl;
@@ -323,8 +368,5 @@ private:
 	*/
 	TArray<FString> IgnoreForceCache;
 
-	/** Array of branch name patterns for status queries */
-	TArray<FString> StatusBranchNamePatternsInternal;
-		
 	class FGitSourceControlRunner* Runner = nullptr;
 };

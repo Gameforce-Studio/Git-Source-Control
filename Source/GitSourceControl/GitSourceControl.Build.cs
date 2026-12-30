@@ -13,6 +13,7 @@ public class GitSourceControl : ModuleRules
 			new string[] {
 				"Core",
 				"CoreUObject",
+				"DeveloperSettings",
 				"Slate",
 				"SlateCore",
 				"InputCore",

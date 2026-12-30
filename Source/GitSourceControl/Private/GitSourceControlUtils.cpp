@@ -854,18 +854,6 @@ void GetUserConfig(const FString& InPathToGitBinary, const FString& InRepository
 
 bool GetBranchName(const FString& InPathToGitBinary, const FString& InRepositoryRoot, FString& OutBranchName)
 {
-	const FGitSourceControlModule* GitSourceControl = FGitSourceControlModule::GetThreadSafe();
-	if (!GitSourceControl)
-	{
-		return false;
-	}
-	const FGitSourceControlProvider& Provider = GitSourceControl->GetProvider();
-	if (!Provider.GetBranchName().IsEmpty())
-	{
-		OutBranchName = Provider.GetBranchName();
-		return true;
-	}
-	
 	bool bResults;
 	TArray<FString> InfoMessages;
 	TArray<FString> ErrorMessages;
@@ -901,18 +889,6 @@ bool GetBranchName(const FString& InPathToGitBinary, const FString& InRepository
 
 bool GetRemoteBranchName(const FString& InPathToGitBinary, const FString& InRepositoryRoot, FString& OutBranchName)
 {
-	const FGitSourceControlModule* GitSourceControl = FGitSourceControlModule::GetThreadSafe();
-	if (!GitSourceControl)
-	{
-		return false;
-	}
-	const FGitSourceControlProvider& Provider = GitSourceControl->GetProvider();
-	if (!Provider.GetRemoteBranchName().IsEmpty())
-	{
-		OutBranchName = Provider.GetRemoteBranchName();
-		return true;
-	}
-
 	TArray<FString> InfoMessages;
 	TArray<FString> ErrorMessages;
 	TArray<FString> Parameters;
@@ -937,31 +913,77 @@ bool GetRemoteBranchName(const FString& InPathToGitBinary, const FString& InRepo
 	return bResults;
 }
 
-bool GetRemoteBranchesWildcard(const FString& InPathToGitBinary, const FString& InRepositoryRoot, const FString& PatternMatch, TArray<FString>& OutBranchNames)
+bool GetBranchInfo(const FString& InPathToGitBinary, const FString& InRepositoryRoot, FGitBranchInfo& OutInfo)
 {
-	TArray<FString> InfoMessages;
+	static const FString LocalPrefix(TEXT("refs/heads/"));
+	static const FString RemotePrefix(TEXT("refs/remotes/"));
+
+	// A single command gives us everything. Reference names cannot contain spaces, so they are safe as separators.
+	const TArray<FString> Parameters{TEXT("--format=\"%(HEAD)%(refname) %(symref) %(upstream)\""), TEXT("refs/heads"), TEXT("refs/remotes")};
+	TArray<FString> Results;
 	TArray<FString> ErrorMessages;
-	TArray<FString> Parameters;
-	Parameters.Add(TEXT("--remotes"));
-	Parameters.Add(TEXT("--list"));
-	bool bResults = RunCommand(TEXT("branch"), InPathToGitBinary, InRepositoryRoot, Parameters, { PatternMatch },
-								InfoMessages, ErrorMessages);
-	if (bResults && InfoMessages.Num() > 0)
+	if (!RunCommand(TEXT("for-each-ref"), InPathToGitBinary, InRepositoryRoot, Parameters, FGitSourceControlModule::GetEmptyStringArray(), Results, ErrorMessages))
 	{
-		OutBranchNames = InfoMessages;
+		LogGitMessages(FGitSourceControlModule::GetEmptyStringArray(), ErrorMessages);
+		return false;
 	}
-	if (!bResults)
+
+	FString Upstream;
+	TSet<FString> References;
+	for (const FString& Result : Results)
 	{
-		static bool bRunOnce = true;
-		if (bRunOnce)
+		TArray<FString> Fields;
+		Result.RightChop(1).ParseIntoArray(Fields, TEXT(" "), false);
+		if (Fields.Num() == 0)
 		{
-			UE_LOG(LogSourceControl, Warning, TEXT("No remote branches matching pattern \"%s\" were found."), *PatternMatch);
-			bRunOnce = false;
+			continue;
+		}
+
+		const FString& Reference = Fields[0];
+		const FString SymbolicTarget = Fields.IsValidIndex(1) ? Fields[1] : FString();
+		References.Add(Reference);
+		if (Reference.StartsWith(LocalPrefix, ESearchCase::CaseSensitive))
+		{
+			if (Result[0] == TEXT('*'))
+			{
+				OutInfo.CurrentBranch = Reference.RightChop(LocalPrefix.Len());
+				Upstream = Fields.IsValidIndex(2) ? Fields[2] : FString();
+			}
+		}
+		else if (SymbolicTarget.IsEmpty())
+		{
+			OutInfo.RemoteBranches.Add(Reference.RightChop(RemotePrefix.Len()));
+		}
+		else if (Reference.Equals(TEXT("refs/remotes/origin/HEAD"), ESearchCase::CaseSensitive))
+		{
+			OutInfo.DefaultRemoteBranch = SymbolicTarget.RightChop(RemotePrefix.Len());
 		}
 	}
-	return bResults;	
+
+	// The configured upstream may have been deleted from the remote
+	if (References.Contains(Upstream))
+	{
+		OutInfo.UpstreamBranch = Upstream.StartsWith(RemotePrefix, ESearchCase::CaseSensitive) ? Upstream.RightChop(RemotePrefix.Len()) : Upstream.RightChop(LocalPrefix.Len());
+	}
+
+	// origin/HEAD is only set by a clone, so fall back to the usual names
+	if (!OutInfo.RemoteBranches.Contains(OutInfo.DefaultRemoteBranch))
+	{
+		OutInfo.DefaultRemoteBranch.Reset();
+		for (const TCHAR* Candidate : {TEXT("origin/main"), TEXT("origin/master")})
+		{
+			if (OutInfo.RemoteBranches.Contains(Candidate))
+			{
+				OutInfo.DefaultRemoteBranch = Candidate;
+				break;
+			}
+		}
+	}
+
+	// Detached HEAD, or a new repository without commits
+	return !OutInfo.CurrentBranch.IsEmpty() || GetBranchName(InPathToGitBinary, InRepositoryRoot, OutInfo.CurrentBranch);
 }
-	
+
 bool GetCommitInfo(const FString& InPathToGitBinary, const FString& InRepositoryRoot, FString& OutCommitId, FString& OutCommitSummary)
 {
 	bool bResults;
@@ -1681,18 +1703,27 @@ void CheckRemote(const FString& InPathToGitBinary, const FString& InRepositoryRo
 		return;
 	}
 	FGitSourceControlProvider& Provider = GitSourceControl->GetProvider();
-	const TArray<FString> StatusBranches = Provider.GetStatusBranchNames();
+	TArray<FString> StatusBranches;
+	// The current branch's remote.
+	FString CurrentBranchName;
+	if (FPaths::IsSamePath(InRepositoryRoot, Provider.GetPathToRepositoryRoot()))
+	{
+		// The branch may have been switched, or branches fetched or pruned, since the last update.
+		Provider.RefreshBranchInfo();
+		StatusBranches = Provider.GetStatusBranchNames();
+		CurrentBranchName = Provider.GetRemoteBranchName();
+	}
+	else
+	{
+		// Submodules have their own branches, so the status branches of the project do not apply to them.
+		GetRemoteBranchName(InPathToGitBinary, InRepositoryRoot, CurrentBranchName);
+	}
 
 	TSet<FString> BranchesToDiff{ StatusBranches };
 
-	bool bDiffAgainstRemoteCurrent = false;
-
-	// Get the current branch's remote.
-	FString CurrentBranchName;
-	if (GetRemoteBranchName(InPathToGitBinary, InRepositoryRoot, CurrentBranchName))
+	const bool bDiffAgainstRemoteCurrent = !CurrentBranchName.IsEmpty();
+	if (bDiffAgainstRemoteCurrent)
 	{
-		// We have a valid remote, so diff against it.
-		bDiffAgainstRemoteCurrent = true;
 		// Ensure that the remote branch is in there.
 		BranchesToDiff.Add(CurrentBranchName);
 	}
@@ -1746,9 +1777,7 @@ void CheckRemote(const FString& InPathToGitBinary, const FString& InRepositoryRo
 		const bool bResultLog = RunCommand(TEXT("log"), InPathToGitBinary, InRepositoryRoot, ParametersLog, FilesToDiff, LogResults, ErrorMessages);
 		if (bResultLog)
 		{
-			// Status Branches may not be initialized because they're not in use by the project. They can also be not initilaized in some other quirky circumstances
-			// eg. When running multi client / dedicated server in editor without running them under the same process, those game instances will run as an editor instance
-			// which means editor plugins are enabled and running, but they don't run UnrealEdEngine, so the status branches are not initialized.
+			// There may be no status branches, if the project turned off the default one or this is a submodule.
 			if (StatusBranches.Num() > 0)
 			{
 				// Check if the files state in the branch in which is changed is actually different from compared branch
@@ -1756,7 +1785,8 @@ void CheckRemote(const FString& InPathToGitBinary, const FString& InRepositoryRo
 				TArray<FString> DiffParametersLog{ TEXT("--pretty="), TEXT("--name-only"), FString::Printf(TEXT("...%s"), *Branch), TEXT(""), TEXT("--") };
 				const bool bResultDiff = RunCommand(TEXT("diff"), InPathToGitBinary, InRepositoryRoot, DiffParametersLog, FilesToDiff, DiffResults, ErrorMessages);
 				// Get the intersection of the 2 containers
-				Intersection = DiffResults.FilterByPredicate([&LogResults](const FString& ChangedFile) { return LogResults.Contains(ChangedFile); });
+				const TSet<FString> LoggedFiles{ LogResults };
+				Intersection = DiffResults.FilterByPredicate([&LoggedFiles](const FString& ChangedFile) { return LoggedFiles.Contains(ChangedFile); });
 			}
 			else
 			{

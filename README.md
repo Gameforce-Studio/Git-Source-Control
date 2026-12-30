@@ -94,52 +94,26 @@ bAutoloadCheckedOutPackages=True
 r.Editor.SkipSourceControlCheckForEditablePackages=1
 ```
 
-## Status Branches - Required Code Changes
+## Status Branches - Setup
 
-Epic Games added Status Branches in 4.20, and this plugin has implemented support for them. See [Workflow on Fortnite](https://youtu.be/p4RcDpGQ_tI?t=1443) for more information. Here is an example of how you may apply it to your own game.
+Epic Games added Status Branches in 4.20, and this plugin has implemented support for them. See [Workflow on Fortnite](https://youtu.be/p4RcDpGQ_tI?t=1443) for more information.
 
-1. Make an `UUnrealEdEngine` subclass, preferrably in an editor only module, or guarded by `WITH_EDITOR`.
-2. Add the following:
+No setup is needed to check against the default branch of the `origin` remote (usually `origin/main`). To use other branches, set them in **Project Settings > Editor > Git Source Control**. Changes apply right away.
 
-```cpp
-#include "ISourceControlModule.h"
-#include "ISourceControlProvider.h"
-
-void UMyEdEngine::Init(IEngineLoop* InEngineLoop)
-{
-	Super::Init(InEngineLoop);
-
-	// Register state branches
-	const ISourceControlModule& SourceControlModule = ISourceControlModule::Get();
-	{
-		ISourceControlProvider& SourceControlProvider = SourceControlModule.GetProvider();
-		// Order matters. Lower values are lower in the hierarchy, i.e., changes from higher branches get automatically merged down.
-		// (Automatic merging requires an appropriately configured CI pipeline)
-		// With this paradigm, the higher the branch is, the stabler it is, and has changes manually promoted up.
-		const TArray<FString> Branches {"origin/develop", "origin/promoted"};
-		SourceControlProvider.RegisterStateBranches(Branches, TEXT("Content"));
-	}
-}
-```
-
-3. Set to use the editor engine in `Config/DefaultEngine.ini` (make sure the class name is `MyUnrealEdEngine` for a class called `UMyUnrealEdEngine`!):
+The settings are saved to `Config/DefaultEditor.ini`. Check that file in to share them with your team, who will get them the next time they start the editor:
 
 ```ini
-[/Script/Engine.Engine]
-UnrealEdEngine=/Script/MyModule.MyEdEngine
+[/Script/GitSourceControl.GitSourceControlProjectSettings]
++StatusBranches=origin/develop
++StatusBranches=origin/promoted
 ```
 
-5. In this example, `origin/promoted` is the highest tested branch. Any changes in this branch are asset changes that do not need testing, and get automatically merged down to `origin/develop`. This may be extended to involve multiple branches, like `origin/trunk`, `origin/main`, or whatever you may prefer, where changes may be cascaded from most-stable to least-stable automatically. With this paradigm, changes from less-stable branches are manually promoted to more-stable branches after a merge review.   
-**NOTE**: The second argument in `RegisterStateBranches` is Perforce specific and is ignored, but is meant to point to the relative content path.
+* **Order matters.** List the least stable branch first and the most stable branch last. In this example, `origin/promoted` is the highest tested branch. Changes in it do not need testing, and get merged down to `origin/develop` automatically (this requires an appropriately configured CI pipeline). Changes from less stable branches are manually promoted to more stable branches after a merge review.
+* **Branches must exist.** The plugin warns about names that are not in your clone, and ignores them until they are fetched.
+* **Wildcards** such as `origin/release/*` can be used by editing the `.ini` file.
+* **To turn the feature off,** leave the list empty and uncheck **Use Default Branch When Empty**.
 
-6. If you decide to implement the status branch code in a editor-only module, ensure the loading phase in the editor module is set to `Default` in your .uproject settings, like so: (Otherwise, the editor will likely have difficulty finding your subclass'd UUnrealEdEngine class.)
-```json
-		{
-			"Name": "MyTestProjectEditor",
-			"Type": "Editor",
-			"LoadingPhase": "Default"
-		}
-```
+Projects that call `RegisterStateBranches` from a custom `UUnrealEdEngine` keep working, but the project settings take priority when they list any branches. You can move the branch names to the project settings and remove the custom class.
 
 ## Status Branches - Conceptual Overview  
 

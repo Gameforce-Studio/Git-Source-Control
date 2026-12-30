@@ -142,12 +142,25 @@ bool GetBranchName(const FString& InPathToGitBinary, const FString& InRepository
  */
 bool GetRemoteBranchName(const FString& InPathToGitBinary, const FString& InRepositoryRoot, FString& OutBranchName);
 
- /**
- * Get Git remote tracking branches that match wildcard
- * @returns false if no matching branches
+/** Snapshot of the branches of a repository */
+struct FGitBranchInfo
+{
+	/** Checked-out local branch, or a description of the commit in detached HEAD */
+	FString CurrentBranch;
+	/** Remote tracking branch of the current branch, empty if it has none or it no longer exists */
+	FString UpstreamBranch;
+	/** Default branch of the origin remote, empty if unknown */
+	FString DefaultRemoteBranch;
+	/** All remote branches, without symbolic references such as origin/HEAD */
+	TArray<FString> RemoteBranches;
+};
+
+/**
+ * Get the current branch, its upstream, and all remote branches known to the local repository
+ * @returns false if the current branch could not be read
  */
- bool GetRemoteBranchesWildcard(const FString& InPathToGitBinary, const FString& InRepositoryRoot, const FString& PatternMatch, TArray<FString>& OutBranchNames);
- 
+bool GetBranchInfo(const FString& InPathToGitBinary, const FString& InRepositoryRoot, FGitBranchInfo& OutInfo);
+
 /**
  * Get Git current commit details
  * @param	InPathToGitBinary	The path to the Git binary

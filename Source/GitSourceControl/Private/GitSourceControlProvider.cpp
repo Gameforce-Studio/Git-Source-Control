@@ -12,6 +12,7 @@
 #include "GitSourceControlCommand.h"
 #include "ISourceControlModule.h"
 #include "GitSourceControlModule.h"
+#include "GitSourceControlProjectSettings.h"
 #include "GitSourceControlUtils.h"
 #include "SGitSourceControlSettings.h"
 #include "GitSourceControlRunner.h"
@@ -144,11 +145,10 @@ void FGitSourceControlProvider::CheckRepositoryStatus()
 		TMap<FString, FGitSourceControlState> States;
 		auto ConditionalRepoInit = [this, &States]()
 		{
-			if (!GitSourceControlUtils::GetBranchName(PathToGitBinary, PathToRepositoryRoot, BranchName))
+			if (!RefreshBranchInfo())
 			{
 				return false;
 			}
-			GitSourceControlUtils::GetRemoteBranchName(PathToGitBinary, PathToRepositoryRoot, RemoteBranchName);
 			GitSourceControlUtils::GetRemoteUrl(PathToGitBinary, PathToRepositoryRoot, RemoteUrl);
 			const TArray<FString> Files{TEXT("*.uasset"), TEXT("*.umap")};
 			TArray<FString> LockableErrorMessages;
@@ -267,6 +267,16 @@ void FGitSourceControlProvider::Close()
 	bGitRepositoryFound = false;
 	UserName.Empty();
 	UserEmail.Empty();
+	{
+		FScopeLock Lock(&BranchInfoLock);
+		bBranchInfoLoaded = false;
+		BranchName.Empty();
+		RemoteBranchName.Empty();
+		RemoteBranches.Empty();
+		DefaultRemoteBranch.Empty();
+		StatusBranches.Empty();
+		MissingStatusBranches.Empty();
+	}
 	if (Runner)
 	{
 		delete Runner;
@@ -368,7 +378,7 @@ FText FGitSourceControlProvider::GetStatusText() const
 	Args.Add( TEXT("RemoteUrl"), FText::FromString(RemoteUrl) );
 	Args.Add( TEXT("UserName"), FText::FromString(UserName) );
 	Args.Add( TEXT("UserEmail"), FText::FromString(UserEmail) );
-	Args.Add( TEXT("BranchName"), FText::FromString(BranchName) );
+	Args.Add( TEXT("BranchName"), FText::FromString(GetBranchName()) );
 	Args.Add( TEXT("CommitId"), FText::FromString(CommitId.Left(8)) );
 	Args.Add( TEXT("CommitSummary"), FText::FromString(CommitSummary) );
 
@@ -690,7 +700,7 @@ TMap<ISourceControlProvider::EStatus, FString> FGitSourceControlProvider::GetSta
 	Result.Add(EStatus::User, UserName);
 	Result.Add(EStatus::Repository, PathToRepositoryRoot);
 	Result.Add(EStatus::Remote, RemoteUrl);
-	Result.Add(EStatus::Branch, BranchName);
+	Result.Add(EStatus::Branch, GetBranchName());
 	Result.Add(EStatus::Email, UserEmail);
 	return Result;
 }
@@ -962,7 +972,15 @@ bool FGitSourceControlProvider::QueryStateBranchConfig(const FString& ConfigSrc,
 
 void FGitSourceControlProvider::RegisterStateBranches(const TArray<FString>& BranchNames, const FString& ContentRootIn)
 {
-	StatusBranchNamePatternsInternal = BranchNames;
+	{
+		FScopeLock Lock(&BranchInfoLock);
+		RegisteredStatusBranches = BranchNames;
+		if (ConfiguredStatusBranches.Num() > 0)
+		{
+			UE_LOG(LogSourceControl, Log, TEXT("Registered status branches are not used because the project settings list status branches."));
+		}
+	}
+	ApplyStatusBranches();
 }
 
 #if ENGINE_MAJOR_VERSION == 5 && ENGINE_MINOR_VERSION >= 7
@@ -990,7 +1008,13 @@ int32 FGitSourceControlProvider::GetStateBranchIndex(const FString& StateBranchN
 	auto StatusBranchNames = GetStatusBranchNames();
 	if (StateBranchName == FEngineVersion::Current().GetBranch())
 	{
-		const int32 CurrentBranchStatusIndex = StatusBranchNames.IndexOfByKey(BranchName);
+		// Status branches are remote branches, so compare against the upstream of the current branch
+		FString CurrentRemoteBranch = GetRemoteBranchName();
+		if (CurrentRemoteBranch.IsEmpty())
+		{
+			CurrentRemoteBranch = TEXT("origin/") + GetBranchName();
+		}
+		const int32 CurrentBranchStatusIndex = StatusBranchNames.IndexOfByKey(CurrentRemoteBranch);
 		const bool bCurrentBranchInStatusBranches = CurrentBranchStatusIndex != INDEX_NONE;
 		// If the user's current branch is tracked as a status branch, give the proper index
 		if (bCurrentBranchInStatusBranches)
@@ -1010,26 +1034,152 @@ int32 FGitSourceControlProvider::GetStateBranchIndex(const FString& StateBranchN
 	return StatusBranchNames.IndexOfByKey(StateBranchName);
 }
 
+FString FGitSourceControlProvider::GetBranchName() const
+{
+	FScopeLock Lock(&BranchInfoLock);
+	return BranchName;
+}
+
+FString FGitSourceControlProvider::GetRemoteBranchName() const
+{
+	FScopeLock Lock(&BranchInfoLock);
+	return RemoteBranchName;
+}
+
 TArray<FString> FGitSourceControlProvider::GetStatusBranchNames() const
 {
-	TArray<FString> StatusBranches;
-	if (PathToGitBinary.IsEmpty() || PathToRepositoryRoot.IsEmpty())
-		return StatusBranches;
-	
-	for (int i = 0; i < StatusBranchNamePatternsInternal.Num(); i++)
+	FScopeLock Lock(&BranchInfoLock);
+	return StatusBranches;
+}
+
+TArray<FString> FGitSourceControlProvider::GetRemoteBranches() const
+{
+	FScopeLock Lock(&BranchInfoLock);
+	return RemoteBranches;
+}
+
+bool FGitSourceControlProvider::RefreshBranchInfo()
+{
+	GitSourceControlUtils::FGitBranchInfo Info;
+	if (!GitSourceControlUtils::GetBranchInfo(PathToGitBinary, PathToRepositoryRoot, Info))
 	{
-		TArray<FString> Matches;
-		bool bResult = GitSourceControlUtils::GetRemoteBranchesWildcard(PathToGitBinary, PathToRepositoryRoot, StatusBranchNamePatternsInternal[i], Matches);
-		if (bResult && Matches.Num() > 0)
+		return false;
+	}
+
+	bool bLostUpstream;
+	{
+		FScopeLock Lock(&BranchInfoLock);
+		bLostUpstream = Info.UpstreamBranch.IsEmpty()
+			&& (!RemoteBranchName.IsEmpty() || !Info.CurrentBranch.Equals(BranchName, ESearchCase::CaseSensitive));
+		BranchName = Info.CurrentBranch;
+		RemoteBranchName = MoveTemp(Info.UpstreamBranch);
+		RemoteBranches = MoveTemp(Info.RemoteBranches);
+		DefaultRemoteBranch = MoveTemp(Info.DefaultRemoteBranch);
+		bBranchInfoLoaded = true;
+	}
+	if (bLostUpstream)
+	{
+		UE_LOG(LogSourceControl, Warning, TEXT("Upstream branch not found for '%s', skipping current branch for remote check. Please push a remote branch."), *Info.CurrentBranch);
+	}
+
+	ResolveStatusBranches();
+	return true;
+}
+
+void FGitSourceControlProvider::UpdateStatusBranchSettings()
+{
+	check(IsInGameThread());
+
+	const UGitSourceControlProjectSettings* Settings = GetDefault<UGitSourceControlProjectSettings>();
+	TArray<FString> Configured;
+	for (const FString& Branch : Settings->StatusBranches)
+	{
+		// Entries which were just added in the settings editor are empty until a branch is picked
+		const FString Trimmed = Branch.TrimStartAndEnd();
+		if (!Trimmed.IsEmpty())
 		{
-			for (int j = 0; j < Matches.Num(); j++)
-			{
-				StatusBranches.Add(Matches[j].TrimStartAndEnd());	
-			}
+			Configured.Add(Trimmed);
 		}
 	}
-	
-	return StatusBranches;
+
+	{
+		FScopeLock Lock(&BranchInfoLock);
+		ConfiguredStatusBranches = MoveTemp(Configured);
+		bUseDefaultStatusBranch = Settings->bUseDefaultBranchWhenEmpty;
+	}
+	ApplyStatusBranches();
+}
+
+bool FGitSourceControlProvider::ResolveStatusBranches()
+{
+	bool bChanged;
+	TArray<FString> NewlyMissing;
+	{
+		FScopeLock Lock(&BranchInfoLock);
+		if (!bBranchInfoLoaded)
+		{
+			// Will be resolved once the branches are known
+			return false;
+		}
+
+		const TArray<FString>& Patterns = ConfiguredStatusBranches.Num() > 0 ? ConfiguredStatusBranches : RegisteredStatusBranches;
+		TArray<FString> Resolved;
+		TArray<FString> Missing;
+		for (const FString& Pattern : Patterns)
+		{
+			const bool bIsWildcard = Pattern.Contains(TEXT("*")) || Pattern.Contains(TEXT("?"));
+			bool bFound = false;
+			for (const FString& Branch : RemoteBranches)
+			{
+				if (bIsWildcard ? Branch.MatchesWildcard(Pattern, ESearchCase::CaseSensitive) : Branch.Equals(Pattern, ESearchCase::CaseSensitive))
+				{
+					Resolved.AddUnique(Branch);
+					bFound = true;
+				}
+			}
+			if (!bFound)
+			{
+				Missing.AddUnique(Pattern);
+				if (!MissingStatusBranches.Contains(Pattern))
+				{
+					NewlyMissing.AddUnique(Pattern);
+				}
+			}
+		}
+		if (Patterns.Num() == 0 && bUseDefaultStatusBranch && !DefaultRemoteBranch.IsEmpty())
+		{
+			Resolved.Add(DefaultRemoteBranch);
+		}
+
+		bChanged = Resolved != StatusBranches;
+		StatusBranches = MoveTemp(Resolved);
+		MissingStatusBranches = MoveTemp(Missing);
+	}
+
+	if (NewlyMissing.Num() > 0)
+	{
+		// Only warn, never edit the setting: it is shared, and this clone may simply not have fetched the branch.
+		const FText Message = FText::Format(LOCTEXT("StatusBranchesMissing", "Status branches not found in this clone: {0}. Fetch, or check the names in Project Settings > Editor > Git Source Control."),
+			FText::FromString(FString::Join(NewlyMissing, TEXT(", "))));
+		FTSMessageLog("SourceControl").Warning(Message);
+		if (IsInGameThread() && !FApp::IsUnattended() && !IsRunningCommandlet())
+		{
+			FMessageLog("SourceControl").Notify(Message, EMessageSeverity::Warning, true);
+		}
+	}
+	return bChanged;
+}
+
+void FGitSourceControlProvider::ApplyStatusBranches()
+{
+	if (ResolveStatusBranches() && IsInGameThread() && IsEnabled())
+	{
+#if ENGINE_MAJOR_VERSION >= 5
+		Execute(ISourceControlOperation::Create<FUpdateStatus>(), FSourceControlChangelistPtr(), FGitSourceControlModule::GetEmptyStringArray(), EConcurrency::Asynchronous);
+#else
+		Execute(ISourceControlOperation::Create<FUpdateStatus>(), FGitSourceControlModule::GetEmptyStringArray(), EConcurrency::Asynchronous);
+#endif
+	}
 }
 
 #undef LOCTEXT_NAMESPACE

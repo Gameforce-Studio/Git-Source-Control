@@ -18,6 +18,7 @@
 #include "ContentBrowserModule.h"
 #include "ContentBrowserDelegates.h"
 
+#include "GitMessageLog.h"
 #include "GitSourceControlOperations.h"
 #include "GitSourceControlUtils.h"
 #include "ISourceControlModule.h"
@@ -66,6 +67,7 @@ void FGitSourceControlModule::StartupModule()
 
 	// load our settings
 	GitSourceControlSettings.LoadSettings();
+	GitSourceControlProvider.UpdateStatusBranchSettings();
 
 	// If configured, do a check if the current user has permissions to access a specified repository. Exit with a fatal error if that is the case.
 	FString RequiredRepositoryAccessURL, RequiredRepositoryAccessBranchName;
@@ -182,16 +184,31 @@ TSharedRef<FExtender> FGitSourceControlModule::OnExtendContentBrowserAssetSelect
 
 void FGitSourceControlModule::CreateGitContentBrowserAssetMenu(FMenuBuilder& MenuBuilder, const TArray<FAssetData> SelectedAssets)
 {
-	if (!FGitSourceControlModule::Get().GetProvider().GetStatusBranchNames().Num())
+	const TArray<FString> BranchNames = GitSourceControlProvider.GetStatusBranchNames();
+	if (BranchNames.Num() == 1)
 	{
-		return;
+		AddDiffAgainstBranchMenuEntry(MenuBuilder, SelectedAssets, BranchNames[0]);
 	}
-	
-	const TArray<FString>& StatusBranchNames = FGitSourceControlModule::Get().GetProvider().GetStatusBranchNames();
-	const FString& BranchName = StatusBranchNames[0];
+	else if (BranchNames.Num() > 1)
+	{
+		MenuBuilder.AddSubMenu(
+			LOCTEXT("StatusBranchDiffMenu", "Diff against status branch"),
+			LOCTEXT("StatusBranchDiffMenuDesc", "Compare this asset to the latest version on a status branch"),
+			FNewMenuDelegate::CreateLambda([this, SelectedAssets, BranchNames](FMenuBuilder& SubMenuBuilder)
+			{
+				for (const FString& BranchName : BranchNames)
+				{
+					AddDiffAgainstBranchMenuEntry(SubMenuBuilder, SelectedAssets, BranchName);
+				}
+			}));
+	}
+}
+
+void FGitSourceControlModule::AddDiffAgainstBranchMenuEntry(FMenuBuilder& MenuBuilder, const TArray<FAssetData> SelectedAssets, const FString BranchName)
+{
 	MenuBuilder.AddMenuEntry(
-		FText::Format(LOCTEXT("StatusBranchDiff", "Diff against status branch"), FText::FromString(BranchName)),
-		FText::Format(LOCTEXT("StatusBranchDiffDesc", "Compare this asset to the latest status branch version"), FText::FromString(BranchName)),
+		FText::Format(LOCTEXT("StatusBranchDiff", "Diff against {0}"), FText::FromString(BranchName)),
+		FText::Format(LOCTEXT("StatusBranchDiffDesc", "Compare this asset to the latest version on {0}"), FText::FromString(BranchName)),
 #if ENGINE_MAJOR_VERSION == 5 && ENGINE_MINOR_VERSION >= 1
 		FSlateIcon(FAppStyle::GetAppStyleSetName(), "SourceControl.Actions.Diff"),
 #else
@@ -248,7 +265,12 @@ void FGitSourceControlModule::DiffAgainstOriginBranch( UObject * InObject, const
 				TArray<FString> Errors;
 				const auto& Revision = GitSourceControlUtils::GetOriginRevisionOnBranch(PathToGitBinary, PathToRepositoryRoot, RelativeFileName, Errors, BranchName);
 
-				check(Revision.IsValid());
+				if (!Revision.IsValid())
+				{
+					// The branch may have been deleted since the menu was opened
+					LogGitMessages(GetEmptyStringArray(), Errors);
+					return;
+				}
 
 				FString TempFileName;
 				if (Revision->Get(TempFileName))
