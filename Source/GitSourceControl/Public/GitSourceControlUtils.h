@@ -281,14 +281,8 @@ bool UpdateFileStagingOnSavedInternal(const FString& Filename);
 void UpdateStateOnAssetRename(const FAssetData& InAssetData, const FString& InOldName);
 
 #if ENGINE_MAJOR_VERSION == 5
-/**
- * 
- *
- * @param	Filename			Saved filename
- * @param	Pkg					Package (for adapting delegate)
- * @param   ObjectSaveContext	Context for save (for adapting delegate)
- */
-bool UpdateChangelistStateByCommand();
+/** Read the project's Git changes and queue the result for the provider to apply. */
+bool UpdateChangelistStateByCommand(TArray<FString>& OutErrorMessages);
 #endif
 	
 /**

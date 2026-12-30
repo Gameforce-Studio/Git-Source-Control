@@ -28,6 +28,7 @@
 #include "Misc/App.h"
 #include "Misc/EngineVersion.h"
 #include "Misc/MessageDialog.h"
+#include "Misc/ScopeLock.h"
 
 #include "Runtime/Launch/Resources/Version.h"
 #if ENGINE_MAJOR_VERSION == 5
@@ -254,6 +255,13 @@ void FGitSourceControlProvider::Close()
 {
 	// clear the cache
 	StateCache.Empty();
+#if ENGINE_MAJOR_VERSION == 5
+	ChangelistsStateCache.Empty();
+	{
+		FScopeLock Lock(&ChangelistStatesLock);
+		PendingChangelistStates.Reset();
+	}
+#endif
 	// Remove all extensions to the "Revision Control" menu in the Editor Toolbar
 	GitSourceControlMenu.Unregister();
 
@@ -301,6 +309,56 @@ TSharedRef<FGitSourceControlChangelistState, ESPMode::ThreadSafe> FGitSourceCont
 		ChangelistsStateCache.Add(InChangelist, NewState);
 		return NewState;
 	}
+}
+
+void FGitSourceControlProvider::QueueChangelistStates(int64 InRequestId, TMap<FString, FGitState>&& InStates)
+{
+	FScopeLock Lock(&ChangelistStatesLock);
+	if (InRequestId > LastQueuedChangelistRequest)
+	{
+		LastQueuedChangelistRequest = InRequestId;
+		PendingChangelistStates.Emplace(MoveTemp(InStates));
+	}
+}
+
+bool FGitSourceControlProvider::ApplyPendingChangelistStates()
+{
+	TMap<FString, FGitState> States;
+	{
+		FScopeLock Lock(&ChangelistStatesLock);
+		if (!PendingChangelistStates.IsSet())
+		{
+			return false;
+		}
+		States = MoveTemp(PendingChangelistStates.GetValue());
+		PendingChangelistStates.Reset();
+	}
+	if (!IsGitAvailable())
+	{
+		return false;
+	}
+
+	const auto Staged = GetStateInternal(FGitSourceControlChangelist::StagedChangelist);
+	const auto Working = GetStateInternal(FGitSourceControlChangelist::WorkingChangelist);
+	for (const auto& Changelist : {Staged, Working})
+	{
+		for (const FSourceControlStateRef& File : Changelist->Files)
+		{
+			StaticCastSharedRef<FGitSourceControlState>(File)->Changelist.Reset();
+		}
+		Changelist->Files.Reset();
+	}
+
+	for (const auto& Pair : States)
+	{
+		const auto State = GetStateInternal(Pair.Key);
+		State->State.FileState = Pair.Value.FileState;
+		State->State.TreeState = Pair.Value.TreeState;
+		const auto& Changelist = Pair.Value.TreeState == ETreeState::Staged ? Staged : Working;
+		State->Changelist = Changelist->Changelist;
+		Changelist->Files.Add(State);
+	}
+	return true;
 }
 #endif
 
@@ -710,6 +768,9 @@ void FGitSourceControlProvider::Tick()
 
 			// let command update the states of any files
 			bStatesUpdated |= Command.Worker->UpdateStates();
+#if ENGINE_MAJOR_VERSION == 5
+			bStatesUpdated |= ApplyPendingChangelistStates();
+#endif
 
 			// dump any messages to output log
 			OutputCommandMessages(Command);
@@ -742,6 +803,9 @@ void FGitSourceControlProvider::Tick()
 		}
 	}
 
+#if ENGINE_MAJOR_VERSION == 5
+	bStatesUpdated |= ApplyPendingChangelistStates();
+#endif
 	if (bStatesUpdated)
 	{
 		OnSourceControlStateChanged.Broadcast();
@@ -866,6 +930,12 @@ ECommandResult::Type FGitSourceControlProvider::IssueCommand(FGitSourceControlCo
 		InCommand.bCommandSuccessful = InCommand.DoWork();
 
 		InCommand.Worker->UpdateStates();
+#if ENGINE_MAJOR_VERSION == 5
+		if (ApplyPendingChangelistStates())
+		{
+			OnSourceControlStateChanged.Broadcast();
+		}
+#endif
 
 		OutputCommandMessages(InCommand);
 

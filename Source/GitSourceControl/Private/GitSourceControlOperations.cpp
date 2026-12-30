@@ -946,12 +946,12 @@ FName FGitUpdateStagingWorker::GetName() const
 
 bool FGitUpdateStagingWorker::Execute(FGitSourceControlCommand& InCommand)
 {
-	return GitSourceControlUtils::UpdateChangelistStateByCommand();
+	return GitSourceControlUtils::UpdateChangelistStateByCommand(InCommand.ResultInfo.ErrorMessages);
 }
 
 bool FGitUpdateStagingWorker::UpdateStates() const
 {
-	return true;
+	return false;
 }
 #endif
 

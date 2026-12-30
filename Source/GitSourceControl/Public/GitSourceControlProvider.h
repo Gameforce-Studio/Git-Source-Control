@@ -6,6 +6,7 @@
 #pragma once
 
 #include "GitSourceControlChangelist.h"
+#include "GitSourceControlState.h"
 #include "ISourceControlProvider.h"
 #include "IGitSourceControlWorker.h"
 #include "GitSourceControlMenu.h"
@@ -185,6 +186,8 @@ public:
 #if ENGINE_MAJOR_VERSION == 5	
 	/** Helper function used to update changelists state cache */
 	TSharedRef<FGitSourceControlChangelistState, ESPMode::ThreadSafe> GetStateInternal(const FGitSourceControlChangelist& InChangelist);
+	/** Queue a successful status result for the editor thread. Older requests can finish out of order. */
+	void QueueChangelistStates(int64 InRequestId, TMap<FString, FGitState>&& InStates);
 #endif
 	
 	/**
@@ -293,6 +296,10 @@ private:
 	TMap<FString, TSharedRef<class FGitSourceControlState, ESPMode::ThreadSafe> > StateCache;
 #if ENGINE_MAJOR_VERSION == 5
 	TMap<FGitSourceControlChangelist, TSharedRef<class FGitSourceControlChangelistState, ESPMode::ThreadSafe> > ChangelistsStateCache;
+	bool ApplyPendingChangelistStates();
+	FCriticalSection ChangelistStatesLock;
+	int64 LastQueuedChangelistRequest = 0;
+	TOptional<TMap<FString, FGitState>> PendingChangelistStates;
 #endif
 
 	/** The currently registered revision control operations */

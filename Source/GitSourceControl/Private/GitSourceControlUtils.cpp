@@ -22,10 +22,10 @@
 #include "Interfaces/IPluginManager.h"
 #include "ISourceControlModule.h"
 #include "Misc/FileHelper.h"
+#include "Misc/Parse.h"
 #include "Misc/Paths.h"
 #include "ISourceControlModule.h"
 #include "GitSourceControlModule.h"
-#include "GitSourceControlChangelistState.h"
 #include "Logging/MessageLog.h"
 #include "Misc/DateTime.h"
 #include "Misc/ScopeLock.h"
@@ -37,6 +37,7 @@
 
 #include "Runtime/Launch/Resources/Version.h"
 #if ENGINE_MAJOR_VERSION == 5 
+#include "HAL/ThreadSafeCounter64.h"
 #include "UObject/ObjectSaveContext.h"
 #endif
 
@@ -974,6 +975,12 @@ public:
 	FString LockUser;
 };
 
+static FString UnquoteGitPath(const FString& InPath)
+{
+	FString UnquotedPath;
+	return FParse::QuotedString(*InPath, UnquotedPath) ? UnquotedPath : InPath;
+}
+
 /**
  * @brief Extract the relative filename from a Git status result.
  *
@@ -990,19 +997,26 @@ R  Content/Textures/T_Perlin_Noise_M.uasset -> Content/Textures/T_Perlin_Noise_M
  */
 static FString FilenameFromGitStatus(const FString& InResult)
 {
-	int32 RenameIndex;
-	FString Result;
-	if (InResult.FindLastChar('>', RenameIndex))
+	if (InResult.Len() < 4 || InResult[2] != ' ')
 	{
-		// Extract only the second part of a rename "from -> to"
-		Result = InResult.RightChop(RenameIndex + 2);
+		return FString();
 	}
-	else
+
+	FString Path = InResult.RightChop(3);
+	Path.RemoveFromEnd(TEXT("\r"));
+	if (InResult[0] == 'R' || InResult[0] == 'C' || InResult[1] == 'R' || InResult[1] == 'C')
 	{
-		// Extract the relative filename from the Git status result (after the 2 letters status and 1 space)
-		Result = InResult.RightChop(3);
+		// Skip a quoted source path before looking for the rename delimiter.
+		FString SourcePath;
+		int32 SourceLength = 0;
+		FParse::QuotedString(*Path, SourcePath, &SourceLength);
+		const int32 Separator = Path.Find(TEXT(" -> "), ESearchCase::CaseSensitive, ESearchDir::FromStart, SourceLength);
+		if (Separator != INDEX_NONE)
+		{
+			Path.RightChopInline(Separator + 4);
+		}
 	}
-	return Result.TrimQuotes();
+	return UnquoteGitPath(Path);
 }
 
 /** Match the relative filename of a Git status result with a provided absolute filename */
@@ -1050,14 +1064,7 @@ public:
 			return;
 		}
 
-		if (IndexState == ' ')
-		{
-			TreeState = ETreeState::Working;
-		}
-		else if (WCopyState == ' ')
-		{
-			TreeState = ETreeState::Staged;
-		}
+		TreeState = IndexState == ' ' ? ETreeState::Working : ETreeState::Staged;
 
 		if (IndexState == '?' || WCopyState == '?')
 		{
@@ -1249,7 +1256,12 @@ bool ListFilesInDirectoryRecurse(const FString& InPathToGitBinary, const FString
 	TArray<FString> ErrorMessages;
 	TArray<FString> Directory;
 	Directory.Add(InDirectory);
-	const bool bResult = RunCommandInternal(TEXT("ls-files"), InPathToGitBinary, InRepositoryRoot, FGitSourceControlModule::GetEmptyStringArray(), Directory, OutFiles, ErrorMessages);
+	const bool bResult = RunCommandInternal(TEXT("-c core.quotepath=false ls-files"), InPathToGitBinary, InRepositoryRoot, FGitSourceControlModule::GetEmptyStringArray(), Directory, OutFiles, ErrorMessages);
+	for (FString& File : OutFiles)
+	{
+		File.RemoveFromEnd(TEXT("\r"));
+		File = UnquoteGitPath(File);
+	}
 	AbsoluteFilenames(InRepositoryRoot, OutFiles);
 	return bResult;
 }
@@ -1686,69 +1698,62 @@ void GetLockedFiles(const TArray<FString>& InFiles, TArray<FString>& OutFiles)
 	}
 }
 
-FString GetFullPathFromGitStatus(const FString& Result, const FString& InRepositoryRoot)
-{
-	const FString& RelativeFilename = FilenameFromGitStatus(Result);
-	FString File = FPaths::ConvertRelativePathToFull(InRepositoryRoot, RelativeFilename);
-	return File;
-}
-
 #if ENGINE_MAJOR_VERSION == 5
-bool UpdateChangelistStateByCommand()
+bool UpdateChangelistStateByCommand(TArray<FString>& OutErrorMessages)
 {
-	// TODO: This is a temporary solution.
-	FModuleManager &ModuleManager = FModuleManager::Get();
-	FName GitModuleName = "GitSourceControl";
-
-	if (!ModuleManager.IsModuleLoaded(GitModuleName))
+	FGitSourceControlModule* GitSourceControl = FGitSourceControlModule::GetThreadSafe();
+	if (!GitSourceControl)
 	{
-		UE_LOG(LogSourceControl, Warning, TEXT("GitSourceControl module is not loaded."));
 		return false;
 	}
-	
-	FGitSourceControlModule& GitSourceControl = FModuleManager::GetModuleChecked<FGitSourceControlModule>("GitSourceControl");
-	FGitSourceControlProvider& Provider = GitSourceControl.GetProvider();
+
+	FGitSourceControlProvider& Provider = GitSourceControl->GetProvider();
 	if (!Provider.IsGitAvailable())
 	{
 		return false;
 	}
-	TSharedRef<FGitSourceControlChangelistState, ESPMode::ThreadSafe> StagedChangelist = Provider.GetStateInternal(FGitSourceControlChangelist::StagedChangelist);
-	TSharedRef<FGitSourceControlChangelistState, ESPMode::ThreadSafe> WorkingChangelist = Provider.GetStateInternal(FGitSourceControlChangelist::WorkingChangelist);
-	StagedChangelist->Files.RemoveAll([](const FSourceControlStateRef& InState){ return true; });
-	WorkingChangelist->Files.RemoveAll([](const FSourceControlStateRef& InState){ return true; });
 
-	TArray<FString> Files;
-	Files.Add(TEXT("Content/"));
-	TArray<FString> Parameters;
-	Parameters.Add(TEXT("--porcelain"));
-	TArray<FString> Results;
-	TArray<FString> ErrorMsg;
-	const bool bResult = RunCommand(TEXT("--no-optional-locks status"), Provider.GetGitBinaryPath(), Provider.GetPathToRepositoryRoot(), Parameters, Files, Results, ErrorMsg);
-	for (const auto& Result : Results)
+	const FString RepositoryRoot = Provider.GetPathToRepositoryRoot();
+	const TArray<FString> Paths = GetSourceControlledAssetPaths().FilterByPredicate([&RepositoryRoot](const FString& Path)
 	{
-		FString File = GetFullPathFromGitStatus(Result, Provider.GetPathToRepositoryRoot());
-		TSharedRef<FGitSourceControlState, ESPMode::ThreadSafe> State = Provider.GetStateInternal(File);
-		// Staged check
-		if (!TChar<TCHAR>::IsWhitespace(Result[0]))
+		return FPaths::IsUnderDirectory(Path, RepositoryRoot) || FPaths::IsSamePath(Path, RepositoryRoot);
+	});
+	if (Paths.Num() == 0)
+	{
+		return false;
+	}
+
+	static FThreadSafeCounter64 ChangelistRequests;
+	const int64 RequestId = ChangelistRequests.Increment();
+	const TArray<FString> Parameters{TEXT("--porcelain"), TEXT("--untracked-files=all"), TEXT("--")};
+	TArray<FString> Results;
+	if (!RunCommand(TEXT("-c core.quotepath=false --no-optional-locks status"), Provider.GetGitBinaryPath(), RepositoryRoot, Parameters, Paths, Results, OutErrorMessages))
+	{
+		return false;
+	}
+
+	TMap<FString, FGitState> States;
+	for (const FString& Result : Results)
+	{
+		const FString RelativePath = FilenameFromGitStatus(Result);
+		if (RelativePath.IsEmpty())
 		{
-			WorkingChangelist->Files.Remove(State);
-			UpdateFileStagingOnSavedInternal(Result);
-			State->Changelist = FGitSourceControlChangelist::StagedChangelist;
-			StagedChangelist->Files.AddUnique(State);
 			continue;
 		}
-		// Working check
-		if (!TChar<TCHAR>::IsWhitespace(Result[1]))
+
+		const FGitStatusParser Status(Result);
+		if (Status.TreeState != ETreeState::Ignored)
 		{
-			StagedChangelist->Files.Remove(State);
-			State->Changelist = FGitSourceControlChangelist::WorkingChangelist;
-			WorkingChangelist->Files.AddUnique(State);
+			FGitState& State = States.FindOrAdd(FPaths::ConvertRelativePathToFull(RepositoryRoot, RelativePath));
+			State.FileState = Status.FileState;
+			State.TreeState = Status.TreeState;
 		}
 	}
+	Provider.QueueChangelistStates(RequestId, MoveTemp(States));
 	return true;
 }
 #endif
-	
+
 // Run a batch of Git "status" command to update status of given files and/or directories.
 bool RunUpdateStatus(const FString& InPathToGitBinary, const FString& InRepositoryRoot, const bool InUsingLfsLocking, const TArray<FString>& InFiles,
 					 TArray<FString>& OutErrorMessages, TMap<FString, FGitSourceControlState>& OutStates)
@@ -1772,14 +1777,15 @@ bool RunUpdateStatus(const FString& InPathToGitBinary, const FString& InReposito
 	}
 	TArray<FString> Results;
 	// avoid locking the index when not needed (useful for status updates)
-	const FString StatusCommand = bCheckIgnored ? TEXT("-c core.quotepath=false --no-optional-locks status") : TEXT("--no-optional-locks status");
-	const bool bResult = RunCommand(StatusCommand, InPathToGitBinary, InRepositoryRoot, Parameters, RepoFiles, Results, OutErrorMessages);
+	const bool bResult = RunCommand(TEXT("-c core.quotepath=false --no-optional-locks status"), InPathToGitBinary, InRepositoryRoot, Parameters, RepoFiles, Results, OutErrorMessages);
 	TMap<FString, FString> ResultsMap;
 	for (const auto& Result : Results)
 	{
-		const FString& RelativeFilename = FilenameFromGitStatus(Result);
-		const FString& File = FPaths::ConvertRelativePathToFull(InRepositoryRoot, RelativeFilename);
-		ResultsMap.Add(File, Result);
+		const FString RelativeFilename = FilenameFromGitStatus(Result);
+		if (!RelativeFilename.IsEmpty())
+		{
+			ResultsMap.Add(FPaths::ConvertRelativePathToFull(InRepositoryRoot, RelativeFilename), Result);
+		}
 	}
 	if (bResult)
 	{
@@ -1787,7 +1793,7 @@ bool RunUpdateStatus(const FString& InPathToGitBinary, const FString& InReposito
 	}
 
 #if ENGINE_MAJOR_VERSION == 5
-	UpdateChangelistStateByCommand();
+	UpdateChangelistStateByCommand(OutErrorMessages);
 #endif
 
 	CheckRemote(InPathToGitBinary, InRepositoryRoot, RepoFiles, OutErrorMessages, OutStates);
