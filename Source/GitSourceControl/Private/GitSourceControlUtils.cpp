@@ -1777,20 +1777,24 @@ void CheckRemote(const FString& InPathToGitBinary, const FString& InRepositoryRo
 		const bool bResultLog = RunCommand(TEXT("log"), InPathToGitBinary, InRepositoryRoot, ParametersLog, FilesToDiff, LogResults, ErrorMessages);
 		if (bResultLog)
 		{
-			// There may be no status branches, if the project turned off the default one or this is a submodule.
-			if (StatusBranches.Num() > 0)
+			if (LogResults.Num() > 0)
 			{
-				// Check if the files state in the branch in which is changed is actually different from compared branch
-				// This opens files for edit if they were modified in another branch but have since been reverted back to state in status.
-				TArray<FString> DiffParametersLog{ TEXT("--pretty="), TEXT("--name-only"), FString::Printf(TEXT("...%s"), *Branch), TEXT(""), TEXT("--") };
-				const bool bResultDiff = RunCommand(TEXT("diff"), InPathToGitBinary, InRepositoryRoot, DiffParametersLog, FilesToDiff, DiffResults, ErrorMessages);
-				// Get the intersection of the 2 containers
+				// Ignore files which were changed on the branch but have since been reverted there.
+				const TArray<FString> ChangedParameters{ TEXT("--name-only"), FString::Printf(TEXT("...%s"), *Branch), TEXT("--") };
+				RunCommand(TEXT("diff"), InPathToGitBinary, InRepositoryRoot, ChangedParameters, FilesToDiff, DiffResults, ErrorMessages);
+
+				// Ignore files which are already identical in HEAD, such as after a squash merge or a cherry-pick.
+				// Paths are compared one to one, so a rename must not hide the old path.
+				TArray<FString> DifferentResults;
+				const TArray<FString> DifferentParameters{ TEXT("--name-only"), TEXT("--no-renames"), TEXT("HEAD"), Branch, TEXT("--") };
+				RunCommand(TEXT("diff"), InPathToGitBinary, InRepositoryRoot, DifferentParameters, FilesToDiff, DifferentResults, ErrorMessages);
+
 				const TSet<FString> LoggedFiles{ LogResults };
-				Intersection = DiffResults.FilterByPredicate([&LoggedFiles](const FString& ChangedFile) { return LoggedFiles.Contains(ChangedFile); });
-			}
-			else
-			{
-				Intersection = LogResults;
+				const TSet<FString> DifferentFiles{ DifferentResults };
+				Intersection = DiffResults.FilterByPredicate([&LoggedFiles, &DifferentFiles](const FString& ChangedFile)
+				{
+					return LoggedFiles.Contains(ChangedFile) && DifferentFiles.Contains(ChangedFile);
+				});
 			}
 
 			for (const FString& NewerFileName : Intersection)
