@@ -269,7 +269,7 @@ bool FGitSourceControlState::CanCheckout() const
 	else
 	{
 		// We don't want to allow checkout if the file is out-of-date, as modifying an out-of-date binary file will most likely result in a merge conflict
-		return State.LockState == ELockState::NotLocked && IsCurrent();
+		return !IsIgnored() && State.LockState == ELockState::NotLocked && IsCurrent();
 	}
 }
 

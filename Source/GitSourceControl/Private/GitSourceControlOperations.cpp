@@ -111,12 +111,35 @@ bool FGitCheckOutWorker::Execute(FGitSourceControlCommand& InCommand)
 		return InCommand.bCommandSuccessful;
 	}
 
-	// lock files: execute the LFS command on relative filenames
-	const TArray<FString>& RelativeFiles = GitSourceControlUtils::RelativeFilenames(InCommand.Files, InCommand.PathToGitRoot);
+	TArray<FString> LockableFiles = InCommand.Files.FilterByPredicate(GitSourceControlUtils::IsFileLFSLockable);
+	if (LockableFiles.Num() == 0)
+	{
+		InCommand.bCommandSuccessful = true;
+		return InCommand.bCommandSuccessful;
+	}
 
-	const TArray<FString>& LockableRelativeFiles = RelativeFiles.FilterByPredicate(GitSourceControlUtils::IsFileLFSLockable);
+	// Direct checkout requests may have no current status. Check Git's ignore rules before locking.
+	TArray<FString> IgnoredFiles;
+	if (!GitSourceControlUtils::GetIgnoredFiles(InCommand.PathToGitBinary, InCommand.PathToRepositoryRoot, LockableFiles, IgnoredFiles, InCommand.ResultInfo.ErrorMessages))
+	{
+		InCommand.bCommandSuccessful = false;
+		return InCommand.bCommandSuccessful;
+	}
 
-	if (LockableRelativeFiles.Num() < 1)
+	for (const FString& IgnoredFile : IgnoredFiles)
+	{
+		InCommand.ResultInfo.InfoMessages.Add(FText::Format(LOCTEXT("CheckoutSkippedIgnoredFile", "Skipped checking out {0} because Git ignores it."), FText::FromString(IgnoredFile)).ToString());
+	}
+	if (IgnoredFiles.Num() > 0)
+	{
+		LockableFiles.RemoveAll([&IgnoredFiles](const FString& File)
+		{
+			return IgnoredFiles.ContainsByPredicate([&File](const FString& IgnoredFile) { return IgnoredFile.Equals(File, ESearchCase::CaseSensitive); });
+		});
+	}
+
+	const TArray<FString> LockableRelativeFiles = GitSourceControlUtils::RelativeFilenames(LockableFiles, InCommand.PathToGitRoot);
+	if (LockableRelativeFiles.Num() == 0)
 	{
 		InCommand.bCommandSuccessful = true;
 		return InCommand.bCommandSuccessful;
@@ -128,12 +151,12 @@ bool FGitCheckOutWorker::Execute(FGitSourceControlCommand& InCommand)
 	if (bSuccess)
 	{
 		TArray<FString> AbsoluteFiles;
-		for (const auto& RelativeFile : RelativeFiles)
+		for (const FString& RelativeFile : LockableRelativeFiles)
 		{
 			FString AbsoluteFile = FPaths::Combine(InCommand.PathToGitRoot, RelativeFile);
-			FGitLockedFilesCache::AddLockedFile(AbsoluteFile, LockUser);
 			FPaths::NormalizeFilename(AbsoluteFile);
-			AbsoluteFiles.Add(AbsoluteFile);
+			FGitLockedFilesCache::AddLockedFile(AbsoluteFile, LockUser);
+			AbsoluteFiles.Add(MoveTemp(AbsoluteFile));
 		}
 
 		GitSourceControlUtils::CollectNewStates(AbsoluteFiles, States, EFileState::Unset, ETreeState::Unset, ELockState::Locked);

@@ -185,6 +185,9 @@ TArray<FString> GetSourceControlledAssetPaths();
 GITSOURCECONTROL_API  bool RunCommand( const FString & InCommand, const FString & InPathToGitBinary, const FString & InRepositoryRoot, const TArray< FString > & InParameters, const TArray< FString > & InFiles, TArray< FString > & OutResults, TArray< FString > & OutErrorMessages );
 bool RunCommandInternalRaw(const FString& InCommand, const FString& InPathToGitBinary, const FString& InRepositoryRoot, const TArray<FString>& InParameters, const TArray<FString>& InFiles, FString& OutResults, FString& OutErrors, const int32 ExpectedReturnCode = 0);
 
+/** Find paths ignored by Git. The input paths must belong to the given repository. */
+bool GetIgnoredFiles(const FString& InPathToGitBinary, const FString& InRepositoryRoot, const TArray<FString>& InFiles, TArray<FString>& OutIgnoredFiles, TArray<FString>& OutErrorMessages);
+
 /**
  * Unloads packages of specified named files
  */

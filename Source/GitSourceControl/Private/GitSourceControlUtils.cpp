@@ -194,7 +194,7 @@ namespace GitSourceControlUtils
 	}
 
 // Launch the Git command line process and extract its results & errors
-bool RunCommandInternalRaw(const FString& InCommand, const FString& InPathToGitBinary, const FString& InRepositoryRoot, const TArray<FString>& InParameters, const TArray<FString>& InFiles, FString& OutResults, FString& OutErrors, const int32 ExpectedReturnCode /* = 0 */)
+static bool RunCommandInternalRaw(const FString& InCommand, const FString& InPathToGitBinary, const FString& InRepositoryRoot, const TArray<FString>& InParameters, const TArray<FString>& InFiles, FString& OutResults, FString& OutErrors, const int32 ExpectedReturnCode, const int32 AlternateSuccessCode)
 {
 	int32 ReturnCode = -1;
 	FString FullCommand;
@@ -271,21 +271,27 @@ bool RunCommandInternalRaw(const FString& InCommand, const FString& InPathToGitB
 	}
 
 	UE_LOG(LogSourceControl, Verbose, TEXT("Git command '%s' exited with code %d."), *InCommand, ReturnCode);
-	if (ReturnCode != ExpectedReturnCode && !OutErrors.IsEmpty())
+	const bool bSuccess = ReturnCode == ExpectedReturnCode || (AlternateSuccessCode != INDEX_NONE && ReturnCode == AlternateSuccessCode);
+	if (!bSuccess && !OutErrors.IsEmpty())
 	{
 		UE_LOG(LogSourceControl, Verbose, TEXT("%s"), *OutErrors);
 	}
 
-	return ReturnCode == ExpectedReturnCode;
+	return bSuccess;
+}
+
+bool RunCommandInternalRaw(const FString& InCommand, const FString& InPathToGitBinary, const FString& InRepositoryRoot, const TArray<FString>& InParameters, const TArray<FString>& InFiles, FString& OutResults, FString& OutErrors, const int32 ExpectedReturnCode)
+{
+	return RunCommandInternalRaw(InCommand, InPathToGitBinary, InRepositoryRoot, InParameters, InFiles, OutResults, OutErrors, ExpectedReturnCode, INDEX_NONE);
 }
 
 // Basic parsing or results & errors from the Git command line process
 static bool RunCommandInternal(const FString& InCommand, const FString& InPathToGitBinary, const FString& InRepositoryRoot, const TArray<FString>& InParameters,
-							   const TArray<FString>& InFiles, TArray<FString>& OutResults, TArray<FString>& OutErrorMessages)
+							   const TArray<FString>& InFiles, TArray<FString>& OutResults, TArray<FString>& OutErrorMessages, const int32 AlternateSuccessCode = INDEX_NONE)
 {
 	FString Results;
 	FString Errors;
-	const bool bResult = RunCommandInternalRaw(InCommand, InPathToGitBinary, InRepositoryRoot, InParameters, InFiles, Results, Errors);
+	const bool bResult = RunCommandInternalRaw(InCommand, InPathToGitBinary, InRepositoryRoot, InParameters, InFiles, Results, Errors, 0, AlternateSuccessCode);
 
 	TArray<FString> Lines;
 	Results.ParseIntoArrayLines(Lines);
@@ -819,8 +825,8 @@ TArray<FString> GetSourceControlledAssetPaths()
 	};
 }
 
-bool RunCommand(const FString& InCommand, const FString& InPathToGitBinary, const FString& InRepositoryRoot, const TArray<FString>& InParameters,
-				const TArray<FString>& InFiles, TArray<FString>& OutResults, TArray<FString>& OutErrorMessages)
+static bool RunCommandBatched(const FString& InCommand, const FString& InPathToGitBinary, const FString& InRepositoryRoot, const TArray<FString>& InParameters,
+				const TArray<FString>& InFiles, TArray<FString>& OutResults, TArray<FString>& OutErrorMessages, const int32 AlternateSuccessCode)
 {
 	bool bResult = true;
 
@@ -836,15 +842,21 @@ bool RunCommand(const FString& InCommand, const FString& InPathToGitBinary, cons
 				FilesInBatch.Add(InFiles[FileCount]);
 			}
 
-			bResult &= RunCommandInternal(InCommand, InPathToGitBinary, InRepositoryRoot, InParameters, FilesInBatch, OutResults, OutErrorMessages);
+			bResult &= RunCommandInternal(InCommand, InPathToGitBinary, InRepositoryRoot, InParameters, FilesInBatch, OutResults, OutErrorMessages, AlternateSuccessCode);
 		}
 	}
 	else
 	{
-		bResult = RunCommandInternal(InCommand, InPathToGitBinary, InRepositoryRoot, InParameters, InFiles, OutResults, OutErrorMessages);
+		bResult = RunCommandInternal(InCommand, InPathToGitBinary, InRepositoryRoot, InParameters, InFiles, OutResults, OutErrorMessages, AlternateSuccessCode);
 	}
 
 	return bResult;
+}
+
+bool RunCommand(const FString& InCommand, const FString& InPathToGitBinary, const FString& InRepositoryRoot, const TArray<FString>& InParameters,
+				const TArray<FString>& InFiles, TArray<FString>& OutResults, TArray<FString>& OutErrorMessages)
+{
+	return RunCommandBatched(InCommand, InPathToGitBinary, InRepositoryRoot, InParameters, InFiles, OutResults, OutErrorMessages, INDEX_NONE);
 }
 
 #ifndef GIT_USE_CUSTOM_LFS
@@ -983,6 +995,30 @@ static FString UnquoteGitPath(const FString& InPath)
 {
 	FString UnquotedPath;
 	return FParse::QuotedString(*InPath, UnquotedPath) ? UnquotedPath : InPath;
+}
+
+bool GetIgnoredFiles(const FString& InPathToGitBinary, const FString& InRepositoryRoot, const TArray<FString>& InFiles, TArray<FString>& OutIgnoredFiles, TArray<FString>& OutErrorMessages)
+{
+	TArray<FString> IgnoredPaths;
+	const TArray<FString> Parameters{TEXT("--")};
+	// Exit code 1 means that none of the paths in the batch matched.
+	if (!RunCommandBatched(TEXT("-c core.quotepath=false check-ignore"), InPathToGitBinary, InRepositoryRoot, Parameters, InFiles, IgnoredPaths, OutErrorMessages, 1))
+	{
+		return false;
+	}
+
+	for (const FString& Path : IgnoredPaths)
+	{
+		FString File = UnquoteGitPath(Path);
+		FPaths::NormalizeFilename(File);
+		if (!InFiles.ContainsByPredicate([&File](const FString& RequestedFile) { return RequestedFile.Equals(File, ESearchCase::CaseSensitive); }))
+		{
+			OutErrorMessages.Add(FText::Format(LOCTEXT("UnexpectedIgnoredFile", "Git returned an unexpected path while checking ignore rules: {0}"), FText::FromString(Path)).ToString());
+			return false;
+		}
+		OutIgnoredFiles.Add(MoveTemp(File));
+	}
+	return true;
 }
 
 /**
