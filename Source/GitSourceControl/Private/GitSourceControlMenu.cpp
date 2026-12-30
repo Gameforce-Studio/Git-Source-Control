@@ -5,6 +5,7 @@
 
 #include "GitSourceControlMenu.h"
 
+#include "GitMessageLog.h"
 #include "GitSourceControlModule.h"
 #include "GitSourceControlProvider.h"
 #include "GitSourceControlOperations.h"
@@ -147,6 +148,7 @@ bool FGitSourceControlMenu::StashAwayAnyModifications()
 	TArray<FString> ErrorMessages;
 	// Check if there is any modification to the working tree
 	const bool bStatusOk = GitSourceControlUtils::RunCommand(TEXT("status"), PathToGitBinary, PathToRespositoryRoot, ParametersStatus, FGitSourceControlModule::GetEmptyStringArray(), InfoMessages, ErrorMessages);
+	LogGitMessages(FGitSourceControlModule::GetEmptyStringArray(), ErrorMessages);
 	if ((bStatusOk) && (InfoMessages.Num() > 0))
 	{
 		// Ask the user before stashing
@@ -155,7 +157,10 @@ bool FGitSourceControlMenu::StashAwayAnyModifications()
 		if (Choice == EAppReturnType::Ok)
 		{
 			const TArray<FString> ParametersStash{ "save \"Stashed by Unreal Engine Git Plugin\"" };
+			InfoMessages.Reset();
+			ErrorMessages.Reset();
 			bStashMadeBeforeSync = GitSourceControlUtils::RunCommand(TEXT("stash"), PathToGitBinary, PathToRespositoryRoot, ParametersStash, FGitSourceControlModule::GetEmptyStringArray(), InfoMessages, ErrorMessages);
+			LogGitMessages(InfoMessages, ErrorMessages);
 			if (!bStashMadeBeforeSync)
 			{
 				FMessageLog SourceControlLog("SourceControl");
@@ -185,6 +190,7 @@ void FGitSourceControlMenu::ReApplyStashedModifications()
 		TArray<FString> InfoMessages;
 		TArray<FString> ErrorMessages;
 		const bool bUnstashOk = GitSourceControlUtils::RunCommand(TEXT("stash"), PathToGitBinary, PathToRespositoryRoot, ParametersStash, FGitSourceControlModule::GetEmptyStringArray(), InfoMessages, ErrorMessages);
+		LogGitMessages(InfoMessages, ErrorMessages);
 		if (!bUnstashOk)
 		{
 			FMessageLog SourceControlLog("SourceControl");

@@ -2,6 +2,7 @@
 
 #include "GitSourceControlConsole.h"
 
+#include "GitMessageLog.h"
 #include "HAL/IConsoleManager.h"
 #include "ISourceControlModule.h"
 
@@ -38,7 +39,21 @@ void GitSourceControlConsole::ExecuteGitConsoleCommand(const TArray<FString>& a_
 
 	FString Results;
 	FString Errors;
-	GitSourceControlUtils::RunCommandInternalRaw(Command, PathToGitBinary, RepositoryRoot, Parameters, TArray<FString>(), Results, Errors);
+	const bool bSucceeded = GitSourceControlUtils::RunCommandInternalRaw(Command, PathToGitBinary, RepositoryRoot, Parameters, TArray<FString>(), Results, Errors);
 
-	UE_LOG(LogSourceControl, Log, TEXT("Output:\n%s"), *Results);
+	if (!Results.IsEmpty())
+	{
+		UE_LOG(LogSourceControl, Log, TEXT("%s"), *Results);
+	}
+	TArray<FString> Diagnostics;
+	Errors.ParseIntoArrayLines(Diagnostics);
+	FTSMessageLog Log(TEXT("SourceControl"));
+	for (const FString& Line : Diagnostics)
+	{
+		Log.GitDiagnostic(Line, !bSucceeded);
+	}
+	if (!bSucceeded && Diagnostics.Num() == 0)
+	{
+		UE_LOG(LogSourceControl, Error, TEXT("Git command '%s' failed."), *Command);
+	}
 }

@@ -107,7 +107,46 @@ public:
 		}
 	}
 
+	void GitDiagnostic(const FString& Line, bool bCommandFailed)
+	{
+		const TCHAR* Prefix = *Line;
+		if (Line.StartsWith(TEXT("remote: ")))
+		{
+			Prefix += FCString::Strlen(TEXT("remote: "));
+		}
+		const FText Text = FText::FromString(Line);
+		if (FCString::Strnicmp(Prefix, TEXT("hint:"), 5) == 0)
+		{
+			Info(Text);
+		}
+		else if (FCString::Strnicmp(Prefix, TEXT("warning:"), 8) == 0)
+		{
+			Warning(Text);
+		}
+		else if (bCommandFailed || FCString::Strnicmp(Prefix, TEXT("error:"), 6) == 0 || FCString::Strnicmp(Prefix, TEXT("fatal:"), 6) == 0)
+		{
+			Error(Text);
+		}
+		else
+		{
+			Info(Text);
+		}
+	}
+
 private:
 
 	FMessageLog Log;
 };
+
+inline void LogGitMessages(const TArray<FString>& InfoMessages, const TArray<FString>& ErrorMessages)
+{
+	FTSMessageLog Log(TEXT("SourceControl"));
+	for (const FString& Message : InfoMessages)
+	{
+		Log.Info(FText::FromString(Message));
+	}
+	for (const FString& Message : ErrorMessages)
+	{
+		Log.GitDiagnostic(Message, true);
+	}
+}

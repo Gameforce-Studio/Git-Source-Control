@@ -176,11 +176,9 @@ void FGitSourceControlProvider::CheckRepositoryStatus()
 			const TArray<FString> ProjectDirs = GitSourceControlUtils::GetSourceControlledAssetPaths();
 
 			TArray<FString> StatusErrorMessages;
-			if (!GitSourceControlUtils::RunUpdateStatus(PathToGitBinary, PathToRepositoryRoot, bUsingGitLfsLocking, ProjectDirs, StatusErrorMessages, States))
-			{
-				return false;
-			}
-			return true;
+			const bool bStatusUpdated = GitSourceControlUtils::RunUpdateStatus(PathToGitBinary, PathToRepositoryRoot, bUsingGitLfsLocking, ProjectDirs, StatusErrorMessages, States);
+			LogGitMessages(FGitSourceControlModule::GetEmptyStringArray(), StatusErrorMessages);
+			return bStatusUpdated;
 		};
 		if (ConditionalRepoInit())
 		{
@@ -716,16 +714,10 @@ void FGitSourceControlProvider::RegisterWorker( const FName& InName, const FGetG
 
 void FGitSourceControlProvider::OutputCommandMessages(const FGitSourceControlCommand& InCommand) const
 {
-	FTSMessageLog SourceControlLog("SourceControl");
-
-	for (int32 ErrorIndex = 0; ErrorIndex < InCommand.ResultInfo.ErrorMessages.Num(); ++ErrorIndex)
+	LogGitMessages(InCommand.ResultInfo.InfoMessages, InCommand.ResultInfo.ErrorMessages);
+	if (!InCommand.bCommandSuccessful && !InCommand.IsCanceled() && InCommand.ResultInfo.ErrorMessages.Num() == 0)
 	{
-		SourceControlLog.Error(FText::FromString(InCommand.ResultInfo.ErrorMessages[ErrorIndex]));
-	}
-
-	for (int32 InfoIndex = 0; InfoIndex < InCommand.ResultInfo.InfoMessages.Num(); ++InfoIndex)
-	{
-		SourceControlLog.Info(FText::FromString(InCommand.ResultInfo.InfoMessages[InfoIndex]));
+		UE_LOG(LogSourceControl, Error, TEXT("Git operation '%s' failed."), *InCommand.Operation->GetName().ToString());
 	}
 }
 
@@ -897,10 +889,14 @@ ECommandResult::Type FGitSourceControlProvider::ExecuteSynchronousCommand(FGitSo
 		{
 			Result = ECommandResult::Succeeded;
 		}
-		else if (!bSuppressResponseMsg)
+		else if (Result == ECommandResult::Failed && !bSuppressResponseMsg)
 		{
-			FMessageDialog::Open( EAppMsgType::Ok, LOCTEXT("Git_ServerUnresponsive", "Git command failed. Please check your connection and try again, or check the output log for more information.") );
-			UE_LOG(LogSourceControl, Error, TEXT("Command '%s' Failed!"), *InCommand.Operation->GetName().ToString());
+			const FText OperationName = FText::FromName(InCommand.Operation->GetName());
+			const TArray<FString>& Errors = InCommand.ResultInfo.ErrorMessages;
+			const FText Message = Errors.Num() > 0
+				? FText::Format(LOCTEXT("GitOperationFailedWithDetails", "Git could not complete {0}.\n\n{1}\n\nSee the Source Control log for details."), OperationName, FText::FromString(Errors[0]))
+				: FText::Format(LOCTEXT("GitOperationFailed", "Git could not complete {0}. See the Source Control log for details."), OperationName);
+			FMessageDialog::Open(EAppMsgType::Ok, Message);
 		}
 	}
 

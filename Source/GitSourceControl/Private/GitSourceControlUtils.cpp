@@ -5,6 +5,7 @@
 
 #include "GitSourceControlUtils.h"
 
+#include "Containers/StringConv.h"
 #include "GitMessageLog.h"
 #include "GitSourceControlCommand.h"
 #include "GitSourceControlModule.h"
@@ -195,9 +196,9 @@ namespace GitSourceControlUtils
 // Launch the Git command line process and extract its results & errors
 bool RunCommandInternalRaw(const FString& InCommand, const FString& InPathToGitBinary, const FString& InRepositoryRoot, const TArray<FString>& InParameters, const TArray<FString>& InFiles, FString& OutResults, FString& OutErrors, const int32 ExpectedReturnCode /* = 0 */)
 {
-	int32 ReturnCode = 0;
+	int32 ReturnCode = -1;
 	FString FullCommand;
-	FString LogableCommand; // short version of the command for logging purpose
+	FString CommandArguments = InCommand;
 
 	if (!InRepositoryRoot.IsEmpty())
 	{
@@ -219,28 +220,21 @@ bool RunCommandInternalRaw(const FString& InCommand, const FString& InPathToGitB
 		FullCommand += RepositoryRoot;
 		FullCommand += TEXT("\" ");
 	}
-	// then the git command itself ("status", "log", "commit"...)
-	LogableCommand += InCommand;
-
 	// Append to the command all parameters, and then finally the files
 	for (const auto& Parameter : InParameters)
 	{
-		LogableCommand += TEXT(" ");
-		LogableCommand += Parameter;
+		CommandArguments += TEXT(" ");
+		CommandArguments += Parameter;
 	}
 	for (const auto& File : InFiles)
 	{
-		LogableCommand += TEXT(" \"");
-		LogableCommand += File;
-		LogableCommand += TEXT("\"");
+		CommandArguments += TEXT(" \"");
+		CommandArguments += File;
+		CommandArguments += TEXT("\"");
 	}
 	// Also, Git does not have a "--non-interactive" option, as it auto-detects when there are no connected standard input/output streams
 
-	FullCommand += LogableCommand;
-
-#if UE_BUILD_DEBUG
-	UE_LOG(LogSourceControl, Log, TEXT("RunCommand: 'git %s'"), *LogableCommand);
-#endif
+	FullCommand += CommandArguments;
 
 	FString PathToGitOrEnvBinary = InPathToGitBinary;
 #if PLATFORM_MAC
@@ -267,22 +261,19 @@ bool RunCommandInternalRaw(const FString& InCommand, const FString& InPathToGitB
 	}
 #endif
 
-	FPlatformProcess::ExecProcess(*PathToGitOrEnvBinary, *FullCommand, &ReturnCode, &OutResults, &OutErrors);
-
-#if UE_BUILD_DEBUG
-	// TODO: add a setting to easily enable Verbose logging
-	UE_LOG(LogSourceControl, Verbose, TEXT("RunCommand(%s):\n%s"), *InCommand, *OutResults);
-	if (ReturnCode != ExpectedReturnCode)
+	OutResults.Reset();
+	OutErrors.Reset();
+	if (!FPlatformProcess::ExecProcess(*PathToGitOrEnvBinary, *FullCommand, &ReturnCode, &OutResults, &OutErrors))
 	{
-		UE_LOG(LogSourceControl, Warning, TEXT("RunCommand(%s) ReturnCode=%d:\n%s"), *InCommand, ReturnCode, *OutErrors);
+		OutErrors = FString::Printf(TEXT("Could not launch '%s' for Git command '%s'."), *InPathToGitBinary, *InCommand);
+		UE_LOG(LogSourceControl, Verbose, TEXT("%s"), *OutErrors);
+		return false;
 	}
-#endif
 
-	// Move push/pull progress information from the error stream to the info stream
-	if(ReturnCode == ExpectedReturnCode && OutErrors.Len() > 0)
+	UE_LOG(LogSourceControl, Verbose, TEXT("Git command '%s' exited with code %d."), *InCommand, ReturnCode);
+	if (ReturnCode != ExpectedReturnCode && !OutErrors.IsEmpty())
 	{
-		OutResults.Append(OutErrors);
-		OutErrors.Empty();
+		UE_LOG(LogSourceControl, Verbose, TEXT("%s"), *OutErrors);
 	}
 
 	return ReturnCode == ExpectedReturnCode;
@@ -292,13 +283,27 @@ bool RunCommandInternalRaw(const FString& InCommand, const FString& InPathToGitB
 static bool RunCommandInternal(const FString& InCommand, const FString& InPathToGitBinary, const FString& InRepositoryRoot, const TArray<FString>& InParameters,
 							   const TArray<FString>& InFiles, TArray<FString>& OutResults, TArray<FString>& OutErrorMessages)
 {
-	bool bResult;
 	FString Results;
 	FString Errors;
+	const bool bResult = RunCommandInternalRaw(InCommand, InPathToGitBinary, InRepositoryRoot, InParameters, InFiles, Results, Errors);
 
-	bResult = RunCommandInternalRaw(InCommand, InPathToGitBinary, InRepositoryRoot, InParameters, InFiles, Results, Errors);
-	Results.ParseIntoArray(OutResults, TEXT("\n"), true);
-	Errors.ParseIntoArray(OutErrorMessages, TEXT("\n"), true);
+	TArray<FString> Lines;
+	Results.ParseIntoArrayLines(Lines);
+	OutResults.Append(MoveTemp(Lines));
+	Errors.ParseIntoArrayLines(Lines);
+	if (bResult && Lines.Num() > 0)
+	{
+		// Git uses stderr for progress and warnings even when a command succeeds.
+		FTSMessageLog Log(TEXT("SourceControl"));
+		for (const FString& Line : Lines)
+		{
+			Log.GitDiagnostic(Line, false);
+		}
+	}
+	else
+	{
+		OutErrorMessages.Append(MoveTemp(Lines));
+	}
 
 	return bResult;
 }
@@ -513,6 +518,12 @@ bool CheckGitAvailability(const FString& InPathToGitBinary, FGitVersion* OutVers
 	FString InfoMessages;
 	FString ErrorMessages;
 	bool bGitAvailable = RunCommandInternalRaw(TEXT("version"), InPathToGitBinary, FString(), FGitSourceControlModule::GetEmptyStringArray(), FGitSourceControlModule::GetEmptyStringArray(), InfoMessages, ErrorMessages);
+	if (!bGitAvailable && OutVersion)
+	{
+		TArray<FString> Diagnostics;
+		ErrorMessages.ParseIntoArrayLines(Diagnostics);
+		LogGitMessages(FGitSourceControlModule::GetEmptyStringArray(), Diagnostics);
+	}
 	if (bGitAvailable)
 	{
 		if (!InfoMessages.StartsWith("git version"))
@@ -682,6 +693,7 @@ bool GetBranchName(const FString& InPathToGitBinary, const FString& InRepository
 	else
 	{
 		Parameters.Reset(2);
+		InfoMessages.Reset();
 		Parameters.Add(TEXT("-1"));
 		Parameters.Add(TEXT("--format=\"%h\"")); // no error message while in detached HEAD
 		bResults = RunCommand(TEXT("log"), InPathToGitBinary, InRepositoryRoot, Parameters, FGitSourceControlModule::GetEmptyStringArray(), InfoMessages, ErrorMessages);
@@ -824,11 +836,7 @@ bool RunCommand(const FString& InCommand, const FString& InPathToGitBinary, cons
 				FilesInBatch.Add(InFiles[FileCount]);
 			}
 
-			TArray<FString> BatchResults;
-			TArray<FString> BatchErrors;
-			bResult &= RunCommandInternal(InCommand, InPathToGitBinary, InRepositoryRoot, InParameters, FilesInBatch, BatchResults, BatchErrors);
-			OutResults += BatchResults;
-			OutErrorMessages += BatchErrors;
+			bResult &= RunCommandInternal(InCommand, InPathToGitBinary, InRepositoryRoot, InParameters, FilesInBatch, OutResults, OutErrorMessages);
 		}
 	}
 	else
@@ -914,12 +922,8 @@ bool RunCommit(const FString& InPathToGitBinary, const FString& InRepositoryRoot
 				FilesInBatch.Add(InFiles[FileCount]);
 			}
 			// Next batches "amend" the commit with some more files
-			TArray<FString> BatchResults;
-			TArray<FString> BatchErrors;
 			bResult &= RunCommandInternal(TEXT("add"), InPathToGitBinary, InRepositoryRoot, AddParameters, FilesInBatch, OutResults, OutErrorMessages);
-			bResult &= RunCommandInternal(TEXT("commit"), InPathToGitBinary, InRepositoryRoot, Parameters, FilesInBatch, BatchResults, BatchErrors);
-			OutResults += BatchResults;
-			OutErrorMessages += BatchErrors;
+			bResult &= RunCommandInternal(TEXT("commit"), InPathToGitBinary, InRepositoryRoot, Parameters, FilesInBatch, OutResults, OutErrorMessages);
 		}
 	}
 	else
@@ -1379,11 +1383,7 @@ static void ParseFileStatusResult(const FString& InPathToGitBinary, const FStrin
 					bCheckedLockedFiles = true;
 					TArray<FString> ErrorMessages;
 					GetAllLocks(InRepositoryRoot, InPathToGitBinary, ErrorMessages, LockedFiles);
-					FTSMessageLog SourceControlLog("SourceControl");
-					for (int32 ErrorIndex = 0; ErrorIndex < ErrorMessages.Num(); ++ErrorIndex)
-					{
-						SourceControlLog.Error(FText::FromString(ErrorMessages[ErrorIndex]));
-					}
+					LogGitMessages(FGitSourceControlModule::GetEmptyStringArray(), ErrorMessages);
 				}
 				if (LockedFiles.Contains(File))
 				{
@@ -1825,6 +1825,7 @@ bool UpdateFileStagingOnSavedInternal(const FString& Filename)
 		TArray<FString> DummyResults;
 		TArray<FString> DummyMsgs;
 		bResult = RunCommand(TEXT("add"), Provider.GetGitBinaryPath(), Provider.GetPathToRepositoryRoot(), FGitSourceControlModule::GetEmptyStringArray(), File, DummyResults, DummyMsgs);
+		LogGitMessages(DummyResults, DummyMsgs);
 	}
 	
 	return bResult;
@@ -1854,8 +1855,6 @@ bool RunDumpToFile(const FString& InPathToGitBinary, const FString& InRepository
 	int32 ReturnCode = -1;
 	FString FullCommand;
 
-	FGitSourceControlModule& GitSourceControl = FGitSourceControlModule::Get();
-
 	if (!InRepositoryRoot.IsEmpty())
 	{
 		// Specify the working copy (the root) of the git repository (before the command itself)
@@ -1877,10 +1876,23 @@ bool RunDumpToFile(const FString& InPathToGitBinary, const FString& InRepository
 
 	void* PipeRead = nullptr;
 	void* PipeWrite = nullptr;
+	if (!FPlatformProcess::CreatePipe(PipeRead, PipeWrite))
+	{
+		UE_LOG(LogSourceControl, Error, TEXT("Could not open Git cat-file output pipe."));
+		return false;
+	}
+#if ENGINE_MAJOR_VERSION == 5
+	void* ErrorRead = nullptr;
+	void* ErrorWrite = nullptr;
+	if (!FPlatformProcess::CreatePipe(ErrorRead, ErrorWrite))
+	{
+		FPlatformProcess::ClosePipe(PipeRead, PipeWrite);
+		UE_LOG(LogSourceControl, Error, TEXT("Could not open Git cat-file diagnostics pipe."));
+		return false;
+	}
+#endif
 
-	verify(FPlatformProcess::CreatePipe(PipeRead, PipeWrite));
-
-	UE_LOG(LogSourceControl, Log, TEXT("RunDumpToFile: 'git %s'"), *FullCommand);
+	UE_LOG(LogSourceControl, Verbose, TEXT("Reading Git revision '%s'."), *InParameter);
 
     FString PathToGitOrEnvBinary = InPathToGitBinary;
     #if PLATFORM_MAC
@@ -1907,35 +1919,59 @@ bool RunDumpToFile(const FString& InPathToGitBinary, const FString& InRepository
         }
     #endif
 
-#if ENGINE_MAJOR_VERSION == 5 && 0
-	FProcHandle ProcessHandle = FPlatformProcess::CreateProc(*PathToGitOrEnvBinary, *FullCommand, bLaunchDetached, bLaunchHidden, bLaunchReallyHidden, nullptr, 0, *InRepositoryRoot, PipeWrite, nullptr, nullptr);
+#if ENGINE_MAJOR_VERSION == 5
+	FProcHandle ProcessHandle = FPlatformProcess::CreateProc(*PathToGitOrEnvBinary, *FullCommand, bLaunchDetached, bLaunchHidden, bLaunchReallyHidden, nullptr, 0, *InRepositoryRoot, PipeWrite, nullptr, ErrorWrite);
 #else
 	FProcHandle ProcessHandle = FPlatformProcess::CreateProc(*PathToGitOrEnvBinary, *FullCommand, bLaunchDetached, bLaunchHidden, bLaunchReallyHidden, nullptr, 0, *InRepositoryRoot, PipeWrite);
 #endif
 	if(ProcessHandle.IsValid())
 	{
-		FPlatformProcess::Sleep(0.01f);
-
 		TArray<uint8> BinaryFileContent;
-		bool bShouldContinue = true;
-		while (FPlatformProcess::IsProcRunning(ProcessHandle) || bShouldContinue)
+#if ENGINE_MAJOR_VERSION == 5
+		TArray<uint8> ErrorContent;
+#endif
+		while (true)
 		{
+			const bool bRunning = FPlatformProcess::IsProcRunning(ProcessHandle);
 			TArray<uint8> BinaryData;
-			bShouldContinue = FPlatformProcess::ReadPipeToArray(PipeRead, BinaryData);
-			if (BinaryData.Num() > 0)
+			const bool bReadOutput = FPlatformProcess::ReadPipeToArray(PipeRead, BinaryData);
+#if ENGINE_MAJOR_VERSION == 5
+			TArray<uint8> ErrorData;
+			const bool bReadErrors = FPlatformProcess::ReadPipeToArray(ErrorRead, ErrorData);
+			ErrorContent.Append(MoveTemp(ErrorData));
+#else
+			const bool bReadErrors = false;
+			// Older engines can mix LFS download notices into the binary output pipe.
+			if (BinaryData.Num() > 0 && BinaryData[0] == 'D' && BinaryData.Last() == '\n' && FGitSourceControlModule::Get().AccessSettings().IsUsingGitLfsLocking())
 			{
-				// @todo: this is hacky!
-				bool bIsLFSMessage = BinaryData[0] == 68 // Check for D in "Downloading"
-									&& BinaryData.Last() == 10; // Check for new line
-				if (GitSourceControl.AccessSettings().IsUsingGitLfsLocking() && bIsLFSMessage)
+				BinaryData.Reset();
+			}
+#endif
+			BinaryFileContent.Append(MoveTemp(BinaryData));
+			if (!bReadOutput && !bReadErrors)
+			{
+				if (!bRunning)
 				{
-					continue;
+					break;
 				}
-				BinaryFileContent.Append(MoveTemp(BinaryData));
+				FPlatformProcess::Sleep(0.01f);
 			}
 		}
 
 		FPlatformProcess::GetProcReturnCode(ProcessHandle, &ReturnCode);
+#if ENGINE_MAJOR_VERSION == 5
+		if (ErrorContent.Num() > 0)
+		{
+			const FUTF8ToTCHAR Diagnostics(reinterpret_cast<const ANSICHAR*>(ErrorContent.GetData()), ErrorContent.Num());
+			TArray<FString> Lines;
+			FString(Diagnostics.Length(), Diagnostics.Get()).ParseIntoArrayLines(Lines);
+			FTSMessageLog Log(TEXT("SourceControl"));
+			for (const FString& Line : Lines)
+			{
+				Log.GitDiagnostic(Line, ReturnCode != 0);
+			}
+		}
+#endif
 		if (ReturnCode == 0)
 		{
 			// Save buffer into temp file
@@ -1962,6 +1998,9 @@ bool RunDumpToFile(const FString& InPathToGitBinary, const FString& InRepository
 	}
 
 	FPlatformProcess::ClosePipe(PipeRead, PipeWrite);
+#if ENGINE_MAJOR_VERSION == 5
+	FPlatformProcess::ClosePipe(ErrorRead, ErrorWrite);
+#endif
 
 	return (ReturnCode == 0);
 }
@@ -2520,9 +2559,8 @@ bool PullOrigin(const FString& InPathToGitBinary, const FString& InPathToReposit
 	}
 
 	// Reset HEAD and index to remote
-	TArray<FString> InfoMessages;
 	bool bSuccess = RunCommand(TEXT("pull"), InPathToGitBinary, InPathToRepositoryRoot, { "--rebase", "--autostash" }, FGitSourceControlModule::GetEmptyStringArray(),
-										  InfoMessages, OutErrorMessages);
+												  OutResults, OutErrorMessages);
 
 	if (bShouldReload)
 	{

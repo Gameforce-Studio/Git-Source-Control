@@ -73,13 +73,12 @@ bool FGitConnectWorker::Execute(FGitSourceControlCommand& InCommand)
 	// Could be useful in the future, but all we want to know right now is if connection is up.
 	// Parameters.Add("--exit-code");
 	TArray<FString> InfoMessages;
-	TArray<FString> ErrorMessages;
-	InCommand.bCommandSuccessful = GitSourceControlUtils::RunCommand(TEXT("ls-remote"), InCommand.PathToGitBinary, InCommand.PathToRepositoryRoot, FGitSourceControlModule::GetEmptyStringArray(), FGitSourceControlModule::GetEmptyStringArray(), InfoMessages, ErrorMessages);
+	InCommand.bCommandSuccessful = GitSourceControlUtils::RunCommand(TEXT("ls-remote"), InCommand.PathToGitBinary, InCommand.PathToRepositoryRoot, FGitSourceControlModule::GetEmptyStringArray(), FGitSourceControlModule::GetEmptyStringArray(), InfoMessages, InCommand.ResultInfo.ErrorMessages);
 	if (!InCommand.bCommandSuccessful)
 	{
 		const FText& NotFound = LOCTEXT("GitRemoteFailed", "Failed Git remote connection. Ensure your repo is initialized, and check your connection to the Git host.");
 		InCommand.ResultInfo.ErrorMessages.Add(NotFound.ToString());
-		Operation->SetErrorText(NotFound);
+		Operation->SetErrorText(FText::FromString(InCommand.ResultInfo.ErrorMessages[0]));
 	}
 
 	// TODO: always return true, and enter an offline mode if could not connect to remote
@@ -257,16 +256,19 @@ bool FGitCheckInWorker::Execute(FGitSourceControlCommand& InCommand)
 		{
 			// TODO: configure remote
 			TArray<FString> PushParameters {TEXT("-u"), TEXT("origin"), TEXT("HEAD")};
+		const int32 FirstPushError = InCommand.ResultInfo.ErrorMessages.Num();
 			InCommand.bCommandSuccessful = GitSourceControlUtils::RunCommand(TEXT("push"), InCommand.PathToGitBinary, InCommand.PathToRepositoryRoot,
 																			 PushParameters, FGitSourceControlModule::GetEmptyStringArray(),
 																			 InCommand.ResultInfo.InfoMessages, InCommand.ResultInfo.ErrorMessages);
 
 			if (!InCommand.bCommandSuccessful)
 			{
+			const int32 PushErrorCount = InCommand.ResultInfo.ErrorMessages.Num() - FirstPushError;
 				// if out of date, pull first, then try again
 				bool bWasOutOfDate = false;
-				for (const auto& PushError : InCommand.ResultInfo.ErrorMessages)
+			for (int32 Index = FirstPushError; Index < FirstPushError + PushErrorCount; ++Index)
 				{
+				const FString& PushError = InCommand.ResultInfo.ErrorMessages[Index];
 					if ((PushError.Contains(TEXT("[rejected]")) && (PushError.Contains(TEXT("non-fast-forward")) || PushError.Contains(TEXT("fetch first")))) ||
 						PushError.Contains(TEXT("cannot lock ref")))
 					{
@@ -291,6 +293,10 @@ bool FGitCheckInWorker::Execute(FGitSourceControlCommand& InCommand)
 							InCommand.bCommandSuccessful = GitSourceControlUtils::RunCommand(
 								TEXT("push"), InCommand.PathToGitBinary, InCommand.PathToRepositoryRoot, PushParameters,
 								FGitSourceControlModule::GetEmptyStringArray(), InCommand.ResultInfo.InfoMessages, InCommand.ResultInfo.ErrorMessages);
+							if (InCommand.bCommandSuccessful)
+							{
+								InCommand.ResultInfo.ErrorMessages.RemoveAt(FirstPushError, PushErrorCount);
+							}
 						}
 					}
 
@@ -602,9 +608,12 @@ bool FGitRevertWorker::Execute(FGitSourceControlCommand& InCommand)
 			// may need to try a few times due to file locks from prior operations
 			bool CheckoutSuccess = false;
 			int32 Attempts = 10;
+			FGitSourceControlResultInfo CheckoutResult;
 			while( Attempts-- > 0 )
 			{
-				CheckoutSuccess = GitSourceControlUtils::RunCommand(TEXT("checkout"), InCommand.PathToGitBinary, InCommand.PathToRepositoryRoot, FGitSourceControlModule::GetEmptyStringArray(), OtherThanAddedExistingFiles, InCommand.ResultInfo.InfoMessages, InCommand.ResultInfo.ErrorMessages);
+				CheckoutResult.InfoMessages.Reset();
+				CheckoutResult.ErrorMessages.Reset();
+				CheckoutSuccess = GitSourceControlUtils::RunCommand(TEXT("checkout"), InCommand.PathToGitBinary, InCommand.PathToRepositoryRoot, FGitSourceControlModule::GetEmptyStringArray(), OtherThanAddedExistingFiles, CheckoutResult.InfoMessages, CheckoutResult.ErrorMessages);
 				if (CheckoutSuccess)
 				{
 					break;
@@ -613,6 +622,7 @@ bool FGitRevertWorker::Execute(FGitSourceControlCommand& InCommand)
 				FPlatformProcess::Sleep(0.1f);
 			}
 			
+			InCommand.ResultInfo.Append(CheckoutResult);
 			InCommand.bCommandSuccessful &= CheckoutSuccess;
 		}
 	}
@@ -934,7 +944,7 @@ bool FGitMoveToChangelistWorker::Execute(FGitSourceControlCommand& InCommand)
 	if (bResult)
 	{
 		TMap<FString, FGitSourceControlState> DummyStates;
-		GitSourceControlUtils::RunUpdateStatus(InCommand.PathToGitBinary, InCommand.PathToRepositoryRoot, InCommand.bUsingGitLfsLocking, InCommand.Files, InCommand.ResultInfo.InfoMessages, DummyStates);
+		GitSourceControlUtils::RunUpdateStatus(InCommand.PathToGitBinary, InCommand.PathToRepositoryRoot, InCommand.bUsingGitLfsLocking, InCommand.Files, InCommand.ResultInfo.ErrorMessages, DummyStates);
 	}
 	return bResult;
 }

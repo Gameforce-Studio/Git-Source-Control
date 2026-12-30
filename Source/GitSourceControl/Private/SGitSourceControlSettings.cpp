@@ -5,6 +5,7 @@
 
 #include "SGitSourceControlSettings.h"
 
+#include "GitMessageLog.h"
 #include "Runtime/Launch/Resources/Version.h"
 #include "Fonts/SlateFontInfo.h"
 #include "Misc/App.h"
@@ -697,6 +698,7 @@ FReply SGitSourceControlSettings::OnClickedInitializeGitRepository()
 		Parameters.Add(RemoteUrl.ToString());
 		GitSourceControlUtils::RunCommand(TEXT("remote"), PathToGitBinary, PathToProjectDir, Parameters, FGitSourceControlModule::GetEmptyStringArray(), InfoMessages, ErrorMessages);
 	}
+	LogGitMessages(InfoMessages, ErrorMessages);
 
 	// Check the new repository status to enable connection (branch, user e-mail)
 	GitSourceControl.GetProvider().CheckGitAvailability();
@@ -735,7 +737,10 @@ FReply SGitSourceControlSettings::OnClickedInitializeGitRepository()
 		if(bAutoCreateGitAttributes)
 		{
 			// 2.c. Synchronous (very quick) "lfs install" operation: needs only to be run once by user
+			InfoMessages.Reset();
+			ErrorMessages.Reset();
 			GitSourceControlUtils::RunCommand(TEXT("install"), PathToGitBinary, PathToProjectDir, FGitSourceControlModule::GetEmptyStringArray(), FGitSourceControlModule::GetEmptyStringArray(), InfoMessages, ErrorMessages);
+			LogGitMessages(InfoMessages, ErrorMessages);
 
 			// 2.d. Create a ".gitattributes" file to enable Git LFS (Large File System) for the whole "Content/" subdir
 			const FString GitAttributesFilename = FPaths::Combine(FPaths::ProjectDir(), TEXT(".gitattributes"));
