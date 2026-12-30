@@ -1159,7 +1159,7 @@ bool FGitSourceControlProvider::ResolveStatusBranches()
 	if (NewlyMissing.Num() > 0)
 	{
 		// Only warn, never edit the setting: it is shared, and this clone may simply not have fetched the branch.
-		const FText Message = FText::Format(LOCTEXT("StatusBranchesMissing", "Status branches not found in this clone: {0}. Fetch, or check the names in Project Settings > Editor > Git Source Control."),
+		const FText Message = FText::Format(LOCTEXT("StatusBranchesMissing", "Status branches not found in this clone: {0}. Fetch, or check the names in Project Settings > Plugins > Git Source Control."),
 			FText::FromString(FString::Join(NewlyMissing, TEXT(", "))));
 		FTSMessageLog("SourceControl").Warning(Message);
 		if (IsInGameThread() && !FApp::IsUnattended() && !IsRunningCommandlet())

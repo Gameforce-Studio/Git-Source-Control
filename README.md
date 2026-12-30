@@ -98,7 +98,7 @@ r.Editor.SkipSourceControlCheckForEditablePackages=1
 
 Epic Games added Status Branches in 4.20, and this plugin has implemented support for them. See [Workflow on Fortnite](https://youtu.be/p4RcDpGQ_tI?t=1443) for more information.
 
-No setup is needed to check against the default branch of the `origin` remote (usually `origin/main`). To use other branches, set them in **Project Settings > Editor > Git Source Control**. Changes apply right away.
+No setup is needed to check against the default branch of the `origin` remote (usually `origin/main`). To use other branches, set them in **Project Settings > Plugins > Git Source Control**. Changes apply right away.
 
 The settings are saved to `Config/DefaultEditor.ini`. Check that file in to share them with your team, who will get them the next time they start the editor:
 

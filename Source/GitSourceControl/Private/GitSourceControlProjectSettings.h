@@ -30,6 +30,8 @@ public:
 	UPROPERTY(config, EditAnywhere, Category = "Status Branches")
 	bool bUseDefaultBranchWhenEmpty = true;
 
+	virtual FName GetCategoryName() const override { return TEXT("Plugins"); }
+
 #if WITH_EDITOR
 	virtual void PostEditChangeProperty(struct FPropertyChangedEvent& PropertyChangedEvent) override;
 #endif
