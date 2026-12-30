@@ -45,6 +45,13 @@
 #include "Async/Async.h"
 #include "UObject/Linker.h"
 
+#if PLATFORM_WINDOWS
+#include "Misc/ScopeExit.h"
+#pragma push_macro("GetUserName")
+#include "Windows/WindowsHWrapper.h"
+#pragma pop_macro("GetUserName")
+#endif
+
 #ifndef GIT_DEBUG_STATUS
 #define GIT_DEBUG_STATUS 0
 #endif
@@ -193,8 +200,174 @@ namespace GitSourceControlUtils
 		return ChangeRepositoryRootIfSubmodule(AbsoluteFilePaths, PathToRepositoryRoot);
 	}
 
+#if PLATFORM_WINDOWS
+#include "Windows/AllowWindowsPlatformTypes.h"
+
+static FString FindNativeGitDirectory(const FString& InGitBinary)
+{
+	if (FPaths::IsRelative(InGitBinary) || InGitBinary.Contains(TEXT(";")))
+	{
+		return FString();
+	}
+
+	const FString GitDirectory = FPaths::GetPath(InGitBinary);
+	const FString DirectoryName = FPaths::GetCleanFilename(GitDirectory);
+	if (DirectoryName != TEXT("bin") && DirectoryName != TEXT("cmd"))
+	{
+		return FString();
+	}
+
+	const FString ParentDirectory = FPaths::GetPath(GitDirectory);
+	const FString ParentName = FPaths::GetCleanFilename(ParentDirectory);
+	const TCHAR* const NativeLayouts[] = { TEXT("ucrt64"), TEXT("mingw64"), TEXT("clangarm64"), TEXT("mingw32") };
+	FString NativeDirectory;
+	for (const TCHAR* Layout : NativeLayouts)
+	{
+		if (DirectoryName == TEXT("bin") && ParentName == Layout && FPaths::FileExists(InGitBinary))
+		{
+			return GitDirectory;
+		}
+
+		const FString Candidate = FPaths::Combine(ParentDirectory, Layout, TEXT("bin"));
+		if (FPaths::FileExists(FPaths::Combine(Candidate, TEXT("git.exe"))))
+		{
+			// An installation with multiple native layouts is ambiguous.
+			if (!NativeDirectory.IsEmpty())
+			{
+				return FString();
+			}
+			NativeDirectory = Candidate;
+		}
+	}
+	return NativeDirectory;
+}
+
+static bool ExecLfsWithNativeGit(const FString& InBinary, const FString& InArguments, const FString& InNativeGitDirectory,
+	int32& OutReturnCode, FString& OutResults, FString& OutErrors)
+{
+	TCHAR* ParentEnvironment = ::GetEnvironmentStringsW();
+	if (!ParentEnvironment)
+	{
+		return false;
+	}
+	ON_SCOPE_EXIT { ::FreeEnvironmentStringsW(ParentEnvironment); };
+
+	// LFS resolves its own Git executable using PATH. Scope the change to this child process.
+	FString ChildPath = TEXT("PATH=") + InNativeGitDirectory;
+	ChildPath.ReplaceInline(TEXT("/"), TEXT("\\"));
+	TArray<FString> EnvironmentEntries;
+	for (const TCHAR* Entry = ParentEnvironment; *Entry; Entry += FCString::Strlen(Entry) + 1)
+	{
+		if (FCString::Strnicmp(Entry, TEXT("PATH="), 5) == 0)
+		{
+			ChildPath += TEXT(";");
+			ChildPath += Entry + 5;
+		}
+		else
+		{
+			EnvironmentEntries.Emplace(Entry);
+		}
+	}
+	EnvironmentEntries.Add(MoveTemp(ChildPath));
+	EnvironmentEntries.Sort([](const FString& Left, const FString& Right) { return Left.Compare(Right, ESearchCase::IgnoreCase) < 0; });
+
+	TArray<TCHAR> Environment;
+	for (const FString& Entry : EnvironmentEntries)
+	{
+		Environment.Append(*Entry, Entry.Len() + 1);
+	}
+	Environment.Add(TEXT('\0'));
+
+	void* StdOutRead = nullptr;
+	void* StdOutWrite = nullptr;
+	void* StdErrRead = nullptr;
+	void* StdErrWrite = nullptr;
+	ON_SCOPE_EXIT
+	{
+		FPlatformProcess::ClosePipe(StdOutRead, StdOutWrite);
+		FPlatformProcess::ClosePipe(StdErrRead, StdErrWrite);
+	};
+	if (!FPlatformProcess::CreatePipe(StdOutRead, StdOutWrite) || !FPlatformProcess::CreatePipe(StdErrRead, StdErrWrite))
+	{
+		return false;
+	}
+
+	SIZE_T AttributeSize = 0;
+	::InitializeProcThreadAttributeList(nullptr, 1, 0, &AttributeSize);
+	HANDLE InheritedHandles[] = { StdOutWrite, StdErrWrite };
+	TArray<uint8> AttributeStorage;
+	AttributeStorage.SetNumUninitialized(static_cast<int32>(AttributeSize));
+	STARTUPINFOEXW StartupInfo{};
+	StartupInfo.StartupInfo.cb = sizeof(StartupInfo);
+	StartupInfo.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+	StartupInfo.StartupInfo.hStdInput = ::GetStdHandle(STD_INPUT_HANDLE);
+	StartupInfo.StartupInfo.hStdOutput = StdOutWrite;
+	StartupInfo.StartupInfo.hStdError = StdErrWrite;
+	StartupInfo.lpAttributeList = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(AttributeStorage.GetData());
+	if (!AttributeSize || !::InitializeProcThreadAttributeList(StartupInfo.lpAttributeList, 1, 0, &AttributeSize))
+	{
+		return false;
+	}
+	ON_SCOPE_EXIT { ::DeleteProcThreadAttributeList(StartupInfo.lpAttributeList); };
+
+	if (!::UpdateProcThreadAttribute(StartupInfo.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+		InheritedHandles, sizeof(InheritedHandles), nullptr, nullptr))
+	{
+		return false;
+	}
+
+	FString CommandLine = FString::Printf(TEXT("\"%s\" %s"), *InBinary, *InArguments);
+	PROCESS_INFORMATION ProcessInfo{};
+	const DWORD Flags = CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP;
+	if (!::CreateProcessW(*InBinary, CommandLine.GetCharArray().GetData(), nullptr, nullptr, TRUE, Flags,
+		Environment.GetData(), nullptr, &StartupInfo.StartupInfo, &ProcessInfo))
+	{
+		return false;
+	}
+	::CloseHandle(ProcessInfo.hThread);
+	ON_SCOPE_EXIT { ::CloseHandle(ProcessInfo.hProcess); };
+
+	void* const ReadPipes[] = { StdOutRead, StdErrRead };
+	TArray<uint8> OutputBytes[2];
+	auto DrainOutput = [&]()
+	{
+		for (int32 Index = 0; Index < UE_ARRAY_COUNT(ReadPipes); ++Index)
+		{
+			TArray<uint8> Bytes;
+			FPlatformProcess::ReadPipeToArray(ReadPipes[Index], Bytes);
+			OutputBytes[Index].Append(MoveTemp(Bytes));
+		}
+	};
+	do
+	{
+		DrainOutput();
+	} while (::WaitForSingleObject(ProcessInfo.hProcess, 5) == WAIT_TIMEOUT);
+	DrainOutput();
+
+	FString* const Outputs[] = { &OutResults, &OutErrors };
+	for (int32 Index = 0; Index < UE_ARRAY_COUNT(Outputs); ++Index)
+	{
+		if (OutputBytes[Index].Num() > 0)
+		{
+			const FUTF8ToTCHAR Converted(reinterpret_cast<const ANSICHAR*>(OutputBytes[Index].GetData()), OutputBytes[Index].Num());
+			*Outputs[Index] = FString(Converted.Length(), Converted.Get());
+		}
+	}
+
+	DWORD ExitCode;
+	if (::GetExitCodeProcess(ProcessInfo.hProcess, &ExitCode))
+	{
+		OutReturnCode = static_cast<int32>(ExitCode);
+	}
+	// The process launched, so the caller must use its result even if the LFS operation failed.
+	return true;
+}
+
+#include "Windows/HideWindowsPlatformTypes.h"
+#endif
+
 // Launch the Git command line process and extract its results & errors
-static bool RunCommandInternalRaw(const FString& InCommand, const FString& InPathToGitBinary, const FString& InRepositoryRoot, const TArray<FString>& InParameters, const TArray<FString>& InFiles, FString& OutResults, FString& OutErrors, const int32 ExpectedReturnCode, const int32 AlternateSuccessCode)
+static bool RunCommandInternalRaw(const FString& InCommand, const FString& InPathToGitBinary, const FString& InRepositoryRoot, const TArray<FString>& InParameters, const TArray<FString>& InFiles, FString& OutResults, FString& OutErrors, const int32 ExpectedReturnCode, const int32 AlternateSuccessCode, const FString& InNativeGitDirectory = FString())
 {
 	int32 ReturnCode = -1;
 	FString FullCommand;
@@ -263,7 +436,16 @@ static bool RunCommandInternalRaw(const FString& InCommand, const FString& InPat
 
 	OutResults.Reset();
 	OutErrors.Reset();
-	if (!FPlatformProcess::ExecProcess(*PathToGitOrEnvBinary, *FullCommand, &ReturnCode, &OutResults, &OutErrors))
+	bool bLaunched = false;
+#if PLATFORM_WINDOWS
+	if (!InNativeGitDirectory.IsEmpty())
+	{
+		bLaunched = ExecLfsWithNativeGit(PathToGitOrEnvBinary, FullCommand, InNativeGitDirectory, ReturnCode, OutResults, OutErrors);
+	}
+#else
+	(void)InNativeGitDirectory;
+#endif
+	if (!bLaunched && !FPlatformProcess::ExecProcess(*PathToGitOrEnvBinary, *FullCommand, &ReturnCode, &OutResults, &OutErrors))
 	{
 		OutErrors = FString::Printf(TEXT("Could not launch '%s' for Git command '%s'."), *InPathToGitBinary, *InCommand);
 		UE_LOG(LogSourceControl, Verbose, TEXT("%s"), *OutErrors);
@@ -287,11 +469,11 @@ bool RunCommandInternalRaw(const FString& InCommand, const FString& InPathToGitB
 
 // Basic parsing or results & errors from the Git command line process
 static bool RunCommandInternal(const FString& InCommand, const FString& InPathToGitBinary, const FString& InRepositoryRoot, const TArray<FString>& InParameters,
-							   const TArray<FString>& InFiles, TArray<FString>& OutResults, TArray<FString>& OutErrorMessages, const int32 AlternateSuccessCode = INDEX_NONE)
+							   const TArray<FString>& InFiles, TArray<FString>& OutResults, TArray<FString>& OutErrorMessages, const int32 AlternateSuccessCode = INDEX_NONE, const FString& InNativeGitDirectory = FString())
 {
 	FString Results;
 	FString Errors;
-	const bool bResult = RunCommandInternalRaw(InCommand, InPathToGitBinary, InRepositoryRoot, InParameters, InFiles, Results, Errors, 0, AlternateSuccessCode);
+	const bool bResult = RunCommandInternalRaw(InCommand, InPathToGitBinary, InRepositoryRoot, InParameters, InFiles, Results, Errors, 0, AlternateSuccessCode, InNativeGitDirectory);
 
 	TArray<FString> Lines;
 	Results.ParseIntoArrayLines(Lines);
@@ -826,7 +1008,7 @@ TArray<FString> GetSourceControlledAssetPaths()
 }
 
 static bool RunCommandBatched(const FString& InCommand, const FString& InPathToGitBinary, const FString& InRepositoryRoot, const TArray<FString>& InParameters,
-				const TArray<FString>& InFiles, TArray<FString>& OutResults, TArray<FString>& OutErrorMessages, const int32 AlternateSuccessCode)
+				const TArray<FString>& InFiles, TArray<FString>& OutResults, TArray<FString>& OutErrorMessages, const int32 AlternateSuccessCode, const FString& InNativeGitDirectory = FString())
 {
 	bool bResult = true;
 
@@ -842,12 +1024,12 @@ static bool RunCommandBatched(const FString& InCommand, const FString& InPathToG
 				FilesInBatch.Add(InFiles[FileCount]);
 			}
 
-			bResult &= RunCommandInternal(InCommand, InPathToGitBinary, InRepositoryRoot, InParameters, FilesInBatch, OutResults, OutErrorMessages, AlternateSuccessCode);
+			bResult &= RunCommandInternal(InCommand, InPathToGitBinary, InRepositoryRoot, InParameters, FilesInBatch, OutResults, OutErrorMessages, AlternateSuccessCode, InNativeGitDirectory);
 		}
 	}
 	else
 	{
-		bResult = RunCommandInternal(InCommand, InPathToGitBinary, InRepositoryRoot, InParameters, InFiles, OutResults, OutErrorMessages, AlternateSuccessCode);
+		bResult = RunCommandInternal(InCommand, InPathToGitBinary, InRepositoryRoot, InParameters, InFiles, OutResults, OutErrorMessages, AlternateSuccessCode, InNativeGitDirectory);
 	}
 
 	return bResult;
@@ -867,10 +1049,12 @@ bool RunLFSCommand(const FString& InCommand, const FString& InRepositoryRoot, co
 				   TArray<FString>& OutResults, TArray<FString>& OutErrorMessages)
 {
 	FString Command = InCommand;
+	FString NativeGitDirectory;
 #if GIT_USE_CUSTOM_LFS
 	FString BaseDir = IPluginManager::Get().FindPlugin("GitSourceControl")->GetBaseDir();
 #if PLATFORM_WINDOWS
 	FString LFSLockBinary = FString::Printf(TEXT("%s/git-lfs.exe"), *BaseDir);
+	NativeGitDirectory = FindNativeGitDirectory(GitBinaryFallback);
 #elif PLATFORM_MAC
 #if ENGINE_MAJOR_VERSION >= 5
 #if PLATFORM_MAC_ARM64
@@ -893,7 +1077,7 @@ bool RunLFSCommand(const FString& InCommand, const FString& InRepositoryRoot, co
 	Command = TEXT("lfs ") + Command;
 #endif
 
-	return GitSourceControlUtils::RunCommand(Command, LFSLockBinary, InRepositoryRoot, InParameters, InFiles, OutResults, OutErrorMessages);
+	return RunCommandBatched(Command, LFSLockBinary, InRepositoryRoot, InParameters, InFiles, OutResults, OutErrorMessages, INDEX_NONE, NativeGitDirectory);
 }
 
 // Run a Git "commit" command by batches
