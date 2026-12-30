@@ -404,20 +404,67 @@ bool FGitMarkForAddWorker::Execute(FGitSourceControlCommand& InCommand)
 
 	check(InCommand.Operation->GetName() == GetName());
 
-	InCommand.bCommandSuccessful = GitSourceControlUtils::RunCommand(TEXT("add"), InCommand.PathToGitBinary, InCommand.PathToRepositoryRoot, FGitSourceControlModule::GetEmptyStringArray(), InCommand.Files, InCommand.ResultInfo.InfoMessages, InCommand.ResultInfo.ErrorMessages);
-
+	const TArray<FString> Parameters{TEXT("--")};
+	InCommand.bCommandSuccessful = GitSourceControlUtils::RunCommand(TEXT("add"), InCommand.PathToGitBinary, InCommand.PathToRepositoryRoot, Parameters, InCommand.Files, InCommand.ResultInfo.InfoMessages, InCommand.ResultInfo.ErrorMessages);
 	if (InCommand.bCommandSuccessful)
 	{
 		GitSourceControlUtils::CollectNewStates(InCommand.Files, States, EFileState::Added, ETreeState::Staged);
+		return true;
 	}
-	else
+
+	// Git can stage the other files in a batch and still fail if an explicit path is ignored.
+	TArray<FString> IgnoreResults;
+	TArray<FString> IgnoreErrors;
+	GitSourceControlUtils::RunCommand(TEXT("-c core.quotepath=false check-ignore"), InCommand.PathToGitBinary, InCommand.PathToRepositoryRoot, Parameters, InCommand.Files, IgnoreResults, IgnoreErrors);
+
+	TArray<FString> FilesToAdd = InCommand.Files;
+	TArray<FString> IgnoredFiles;
+	// A check-ignore batch with no matches returns 1 without an error message.
+	if (IgnoreErrors.Num() == 0 && IgnoreResults.Num() > 0)
 	{
+		TSet<FString> IgnoredPaths;
+		for (FString& Path : IgnoreResults)
+		{
+			Path.RemoveFromEnd(TEXT("\r"));
+			IgnoredPaths.Add(Path.TrimQuotes());
+		}
+
+		FilesToAdd.RemoveAll([&](const FString& File)
+		{
+			// A missing file can match an ignore rule. Keep missing files and directories in the add request.
+			if (IgnoredPaths.Contains(File) && FPaths::FileExists(File))
+			{
+				IgnoredFiles.AddUnique(File);
+				return true;
+			}
+			return false;
+		});
+	}
+
+	if (IgnoredFiles.Num() > 0)
+	{
+		for (const FString& File : IgnoredFiles)
+		{
+			InCommand.ResultInfo.InfoMessages.Add(FText::Format(LOCTEXT("AddSkippedIgnoredFile", "Skipped adding {0} because Git ignores it."), FText::FromString(File)).ToString());
+		}
+		GitSourceControlUtils::CollectNewStates(IgnoredFiles, States, EFileState::Unknown, ETreeState::Ignored);
+
+		// Retry the remaining files so any genuine add errors are reported on their own.
+		InCommand.ResultInfo.ErrorMessages.Reset();
+		InCommand.bCommandSuccessful = FilesToAdd.Num() == 0 || GitSourceControlUtils::RunCommand(TEXT("add"), InCommand.PathToGitBinary, InCommand.PathToRepositoryRoot, Parameters, FilesToAdd, InCommand.ResultInfo.InfoMessages, InCommand.ResultInfo.ErrorMessages);
+	}
+
+	if (FilesToAdd.Num() > 0)
+	{
+		// Read the index after a failed or retried batch to account for partial staging.
 		TMap<FString, FGitSourceControlState> UpdatedStates;
-		bool bSuccess = GitSourceControlUtils::RunUpdateStatus(InCommand.PathToGitBinary, InCommand.PathToRepositoryRoot, InCommand.bUsingGitLfsLocking, InCommand.Files, InCommand.ResultInfo.ErrorMessages, UpdatedStates);
-		if (bSuccess)
+		if (GitSourceControlUtils::RunUpdateStatus(InCommand.PathToGitBinary, InCommand.PathToRepositoryRoot, InCommand.bUsingGitLfsLocking, FilesToAdd, InCommand.ResultInfo.ErrorMessages, UpdatedStates))
 		{
 			GitSourceControlUtils::CollectNewStates(UpdatedStates, States);
 		}
+	}
+	if (!InCommand.bCommandSuccessful)
+	{
 		GitSourceControlUtils::RemoveRedundantErrors(InCommand, TEXT("' is outside repository"));
 	}
 
