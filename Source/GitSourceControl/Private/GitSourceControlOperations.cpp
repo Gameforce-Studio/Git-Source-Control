@@ -773,6 +773,7 @@ bool FGitFetchWorker::Execute(FGitSourceControlCommand& InCommand)
 		if (InCommand.bCommandSuccessful)
 		{
 			GitSourceControlUtils::CollectNewStates(UpdatedStates, States);
+			GitSourceControlUtils::GetCommitInfo(InCommand.PathToGitBinary, InCommand.PathToRepositoryRoot, InCommand.CommitId, InCommand.CommitSummary);
 		}
 	}
 
@@ -794,11 +795,15 @@ bool FGitUpdateStatusWorker::Execute(FGitSourceControlCommand& InCommand)
 	check(InCommand.Operation->GetName() == GetName());
 
 	TSharedRef<FUpdateStatus, ESPMode::ThreadSafe> Operation = StaticCastSharedRef<FUpdateStatus>(InCommand.Operation);
+	// Unreal uses an ordinary file-list status request immediately before checkout.
+	const bool bFileOnly = InCommand.Files.Num() > 0 && !Operation->ShouldCheckAllFiles() && !Operation->ShouldGetOpenedOnly()
+		&& !InCommand.Files.ContainsByPredicate([](const FString& Path) { return FPaths::DirectoryExists(Path); });
+	const auto Scope = bFileOnly ? GitSourceControlUtils::EStatusRefreshScope::RequestedFiles : GitSourceControlUtils::EStatusRefreshScope::Project;
 
 	if(InCommand.Files.Num() > 0)
 	{
 		TMap<FString, FGitSourceControlState> UpdatedStates;
-		InCommand.bCommandSuccessful = GitSourceControlUtils::RunUpdateStatus(InCommand.PathToGitBinary, InCommand.PathToRepositoryRoot, InCommand.bUsingGitLfsLocking, InCommand.Files, InCommand.ResultInfo.ErrorMessages, UpdatedStates);
+		InCommand.bCommandSuccessful = GitSourceControlUtils::RunUpdateStatus(InCommand.PathToGitBinary, InCommand.PathToRepositoryRoot, InCommand.bUsingGitLfsLocking, InCommand.Files, InCommand.ResultInfo.ErrorMessages, UpdatedStates, Scope);
 		GitSourceControlUtils::RemoveRedundantErrors(InCommand, TEXT("' is outside repository"));
 		if (InCommand.bCommandSuccessful)
 		{
@@ -838,7 +843,10 @@ bool FGitUpdateStatusWorker::Execute(FGitSourceControlCommand& InCommand)
 		}
 	}
 
-	GitSourceControlUtils::GetCommitInfo(InCommand.PathToGitBinary, InCommand.PathToRepositoryRoot, InCommand.CommitId, InCommand.CommitSummary);
+	if (!bFileOnly)
+	{
+		GitSourceControlUtils::GetCommitInfo(InCommand.PathToGitBinary, InCommand.PathToRepositoryRoot, InCommand.CommitId, InCommand.CommitSummary);
+	}
 
 	// don't use the ShouldUpdateModifiedState() hint here as it is specific to Perforce: the above normal Git status has already told us this information (like Git and Mercurial)
 
@@ -847,7 +855,7 @@ bool FGitUpdateStatusWorker::Execute(FGitSourceControlCommand& InCommand)
 
 bool FGitUpdateStatusWorker::UpdateStates() const
 {
-	bool bUpdated = GitSourceControlUtils::UpdateCachedStates(States);
+	bool bUpdated = GitSourceControlUtils::UpdateCachedStates(States, true);
 
 	FGitSourceControlModule& GitSourceControl = FModuleManager::GetModuleChecked<FGitSourceControlModule>( "GitSourceControl" );
 	FGitSourceControlProvider& Provider = GitSourceControl.GetProvider();

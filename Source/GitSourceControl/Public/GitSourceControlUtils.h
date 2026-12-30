@@ -243,17 +243,16 @@ bool RunCommit(const FString& InPathToGitBinary, const FString& InRepositoryRoot
  */
 GITSOURCECONTROL_API void ParseStatusResults( const FString & InPathToGitBinary, const FString & InRepositoryRoot, const bool InUsingLfsLocking, const TArray< FString > & InFiles, const TMap< FString, FString > & InResults, TMap< FString, FGitSourceControlState > & OutStates );
 
-/**
- * Checks remote branches to see file differences.
- *
- * @param	CurrentBranchName The current branch we are on.
- * @param	InPathToGitBinary	The path to the Git binary
- * @param	InRepositoryRoot	The Git repository from where to run the command - usually the Game directory
- * @param	OnePath				The file to be checked
- * @param	OutErrorMessages	Any errors (from StdErr) as an array per-line
- */
+/** Scope of a status refresh, including the associated branch and changelist checks. */
+enum class EStatusRefreshScope
+{
+	Project,
+	RequestedFiles
+};
+
+/** Check the upstream and configured status branches for file differences. */
 void CheckRemote(const FString& InPathToGitBinary, const FString& InRepositoryRoot, const TArray<FString>& Files,
-				 TArray<FString>& OutErrorMessages, TMap<FString, FGitSourceControlState>& OutStates);
+				 TArray<FString>& OutErrorMessages, TMap<FString, FGitSourceControlState>& OutStates, EStatusRefreshScope InScope = EStatusRefreshScope::Project);
 
 /**
  * Run a Git "status" command and parse it.
@@ -264,10 +263,11 @@ void CheckRemote(const FString& InPathToGitBinary, const FString& InRepositoryRo
  * @param	InFiles				The files to be operated on
  * @param	OutErrorMessages	Any errors (from StdErr) as an array per-line
  * @param   OutStates           The resultant states
+ * @param   InScope             Whether to limit the refresh to the requested files
  * @returns true if the command succeeded and returned no errors
  */
 bool RunUpdateStatus(const FString& InPathToGitBinary, const FString& InRepositoryRoot, const bool InUsingLfsLocking, const TArray<FString>& InFiles,
-					 TArray<FString>& OutErrorMessages, TMap<FString, FGitSourceControlState>& OutStates);
+					 TArray<FString>& OutErrorMessages, TMap<FString, FGitSourceControlState>& OutStates, EStatusRefreshScope InScope = EStatusRefreshScope::Project);
 
 #if ENGINE_MAJOR_VERSION == 5
 /**
@@ -353,6 +353,7 @@ void RemoveRedundantErrors(FGitSourceControlCommand& InCommand, const FString& I
  * @returns true if any states were updated
  */
 GITSOURCECONTROL_API bool UpdateCachedStates( const TMap< const FString, FGitState > & InResults );
+bool UpdateCachedStates(const TMap<const FString, FGitState>& InResults, bool bFromGitStatus);
 
 /**
 * Helper function for various commands to collect new states.

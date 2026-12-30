@@ -1692,9 +1692,21 @@ void ParseStatusResults(const FString& InPathToGitBinary, const FString& InRepos
 }
 
 void CheckRemote(const FString& InPathToGitBinary, const FString& InRepositoryRoot, const TArray<FString>& Files,
-				 TArray<FString>& OutErrorMessages, TMap<FString, FGitSourceControlState>& OutStates)
+				 TArray<FString>& OutErrorMessages, TMap<FString, FGitSourceControlState>& OutStates, EStatusRefreshScope InScope)
 {
 	// We can obtain a list of files that were modified between our remote branches and HEAD. Assumes that fetch has been run to get accurate info.
+	const bool bProjectRefresh = InScope == EStatusRefreshScope::Project;
+	const FString AbsoluteProjectDirPath = FPaths::ConvertRelativePathToFull(FPaths::ProjectDir());
+	const FString AbsolutePluginsDirPath = FPaths::Combine(AbsoluteProjectDirPath, "Plugins/");
+	const FString AbsoluteBinariesDirPath = FPaths::Combine(AbsoluteProjectDirPath, "Binaries/");
+	const FString AbsoluteChecksumFilePath = FPaths::Combine(AbsoluteProjectDirPath, ".checksum");
+	const TArray<FString> FilesToDiff = bProjectRefresh
+		? TArray<FString>{ FPaths::ConvertRelativePathToFull(FPaths::ProjectContentDir()), AbsoluteChecksumFilePath, AbsoluteBinariesDirPath, AbsolutePluginsDirPath }
+		: Files.FilterByPredicate(IsFileLFSLockable);
+	if (FilesToDiff.Num() == 0)
+	{
+		return;
+	}
 
 	// Gather valid remote branches
 	FGitSourceControlModule* GitSourceControl = FGitSourceControlModule::GetThreadSafe();
@@ -1741,23 +1753,9 @@ void CheckRemote(const FString& InPathToGitBinary, const FString& InRepositoryRo
 
 	TMap<FString, FString> NewerFiles;
 
-	const FString AbsoluteProjectDirPath = FPaths::ConvertRelativePathToFull(FPaths::ProjectDir());
-	const FString AbsolutePluginsDirPath = FPaths::Combine(AbsoluteProjectDirPath, "Plugins/");
-	const FString AbsoluteBinariesDirPath = FPaths::Combine(AbsoluteProjectDirPath, "Binaries/");
-	const FString AbsoluteChecksumFilePath = FPaths::Combine(AbsoluteProjectDirPath, ".checksum");
-
-	//const TArray<FString>& RelativeFiles = RelativeFilenames(Files, InRepositoryRoot);
-	// Get the full remote status of the Content and Plugins folder, since it's the only lockable folder we track in editor. 
-	// This shows any new files as well.
-	// Also update the status of `.checksum`.
-	const TArray<FString> FilesToDiff
-	{
-		FPaths::ConvertRelativePathToFull(FPaths::ProjectContentDir()),
-		AbsoluteChecksumFilePath,
-		AbsoluteBinariesDirPath,
-		AbsolutePluginsDirPath,
-	};
-	
+	// Focused comparisons treat filenames literally and account for both paths of a rename.
+	const TCHAR* LogCommand = bProjectRefresh ? TEXT("-c core.quotepath=false log") : TEXT("-c core.quotepath=false --literal-pathspecs log --no-renames");
+	const TCHAR* DiffCommand = bProjectRefresh ? TEXT("-c core.quotepath=false diff") : TEXT("-c core.quotepath=false --literal-pathspecs diff");
 	TArray<FString> ParametersLog{TEXT("--pretty="), TEXT("--name-only"), TEXT(""), TEXT("--")};
 	for (auto& Branch : BranchesToDiff)
 	{
@@ -1774,20 +1772,24 @@ void CheckRemote(const FString& InPathToGitBinary, const FString& InRepositoryRo
 		// .. means commits in the right that are not in the left
 		ParametersLog[2] = FString::Printf(TEXT("..%s"), *Branch);
 
-		const bool bResultLog = RunCommand(TEXT("log"), InPathToGitBinary, InRepositoryRoot, ParametersLog, FilesToDiff, LogResults, ErrorMessages);
+		const bool bResultLog = RunCommand(LogCommand, InPathToGitBinary, InRepositoryRoot, ParametersLog, FilesToDiff, LogResults, ErrorMessages);
 		if (bResultLog)
 		{
 			if (LogResults.Num() > 0)
 			{
 				// Ignore files which were changed on the branch but have since been reverted there.
-				const TArray<FString> ChangedParameters{ TEXT("--name-only"), FString::Printf(TEXT("...%s"), *Branch), TEXT("--") };
-				RunCommand(TEXT("diff"), InPathToGitBinary, InRepositoryRoot, ChangedParameters, FilesToDiff, DiffResults, ErrorMessages);
+				TArray<FString> ChangedParameters{ TEXT("--name-only"), FString::Printf(TEXT("...%s"), *Branch), TEXT("--") };
+				if (!bProjectRefresh)
+				{
+					ChangedParameters.Insert(TEXT("--no-renames"), 0);
+				}
+				RunCommand(DiffCommand, InPathToGitBinary, InRepositoryRoot, ChangedParameters, FilesToDiff, DiffResults, ErrorMessages);
 
 				// Ignore files which are already identical in HEAD, such as after a squash merge or a cherry-pick.
 				// Paths are compared one to one, so a rename must not hide the old path.
 				TArray<FString> DifferentResults;
 				const TArray<FString> DifferentParameters{ TEXT("--name-only"), TEXT("--no-renames"), TEXT("HEAD"), Branch, TEXT("--") };
-				RunCommand(TEXT("diff"), InPathToGitBinary, InRepositoryRoot, DifferentParameters, FilesToDiff, DifferentResults, ErrorMessages);
+				RunCommand(DiffCommand, InPathToGitBinary, InRepositoryRoot, DifferentParameters, FilesToDiff, DifferentResults, ErrorMessages);
 
 				const TSet<FString> LoggedFiles{ LogResults };
 				const TSet<FString> DifferentFiles{ DifferentResults };
@@ -1797,9 +1799,10 @@ void CheckRemote(const FString& InPathToGitBinary, const FString& InRepositoryRo
 				});
 			}
 
-			for (const FString& NewerFileName : Intersection)
+			for (const FString& Path : Intersection)
 			{
-				const FString& NewerFilePath = FPaths::ConvertRelativePathToFull(InRepositoryRoot, NewerFileName);
+				const FString NewerFileName = UnquoteGitPath(Path);
+				const FString NewerFilePath = FPaths::ConvertRelativePathToFull(InRepositoryRoot, NewerFileName);
 
 				// Don't care about mergeable files (.collection, .ini, .uproject, etc)
 				if (!IsFileLFSLockable(NewerFileName))
@@ -2010,7 +2013,7 @@ bool UpdateChangelistStateByCommand(TArray<FString>& OutErrorMessages)
 
 // Run a batch of Git "status" command to update status of given files and/or directories.
 bool RunUpdateStatus(const FString& InPathToGitBinary, const FString& InRepositoryRoot, const bool InUsingLfsLocking, const TArray<FString>& InFiles,
-					 TArray<FString>& OutErrorMessages, TMap<FString, FGitSourceControlState>& OutStates)
+					 TArray<FString>& OutErrorMessages, TMap<FString, FGitSourceControlState>& OutStates, EStatusRefreshScope InScope)
 {
 	// Remove files that aren't in the repository
 	const TArray<FString>& RepoFiles = InFiles.FilterByPredicate([InRepositoryRoot](const FString& File) { return File.StartsWith(InRepositoryRoot); });
@@ -2029,9 +2032,14 @@ bool RunUpdateStatus(const FString& InPathToGitBinary, const FString& InReposito
 	{
 		Parameters.Add(TEXT("--ignored"));
 	}
+	Parameters.Add(TEXT("--"));
 	TArray<FString> Results;
 	// avoid locking the index when not needed (useful for status updates)
-	const bool bResult = RunCommand(TEXT("-c core.quotepath=false --no-optional-locks status"), InPathToGitBinary, InRepositoryRoot, Parameters, RepoFiles, Results, OutErrorMessages);
+	const bool bProjectRefresh = InScope == EStatusRefreshScope::Project;
+	const TCHAR* StatusCommand = bProjectRefresh
+		? TEXT("-c core.quotepath=false --no-optional-locks status")
+		: TEXT("-c core.quotepath=false --no-optional-locks --literal-pathspecs status");
+	const bool bResult = RunCommand(StatusCommand, InPathToGitBinary, InRepositoryRoot, Parameters, RepoFiles, Results, OutErrorMessages);
 	TMap<FString, FString> ResultsMap;
 	for (const auto& Result : Results)
 	{
@@ -2047,10 +2055,13 @@ bool RunUpdateStatus(const FString& InPathToGitBinary, const FString& InReposito
 	}
 
 #if ENGINE_MAJOR_VERSION == 5
-	UpdateChangelistStateByCommand(OutErrorMessages);
+	if (bProjectRefresh)
+	{
+		UpdateChangelistStateByCommand(OutErrorMessages);
+	}
 #endif
 
-	CheckRemote(InPathToGitBinary, InRepositoryRoot, RepoFiles, OutErrorMessages, OutStates);
+	CheckRemote(InPathToGitBinary, InRepositoryRoot, RepoFiles, OutErrorMessages, OutStates, InScope);
 
 	return bResult;
 }
@@ -2070,12 +2081,15 @@ bool UpdateFileStagingOnSavedInternal(const FString& Filename)
 	{
 		return bResult;
 	}
-	TSharedRef<FGitSourceControlState, ESPMode::ThreadSafe> State = Provider.GetStateInternal(Filename);
+	FString AbsoluteFilename = FPaths::ConvertRelativePathToFull(Filename);
+	FPaths::NormalizeFilename(AbsoluteFilename);
+	TSharedRef<FGitSourceControlState, ESPMode::ThreadSafe> State = Provider.GetStateInternal(AbsoluteFilename);
 
-	if (State->Changelist.GetName().Equals(TEXT("Staged")))
+	// A file-only refresh updates the index status without rebuilding the changelist view.
+	if (State->State.TreeState == ETreeState::Staged)
 	{
 		TArray<FString> File;
-		File.Add(Filename);
+		File.Add(AbsoluteFilename);
 		TArray<FString> DummyResults;
 		TArray<FString> DummyMsgs;
 		bResult = RunCommand(TEXT("add"), Provider.GetGitBinaryPath(), Provider.GetPathToRepositoryRoot(), FGitSourceControlModule::GetEmptyStringArray(), File, DummyResults, DummyMsgs);
@@ -2520,6 +2534,11 @@ TArray<FString> AbsoluteFilenames(const TArray<FString>& InFileNames, const FStr
 
 bool UpdateCachedStates(const TMap<const FString, FGitState>& InResults)
 {
+	return UpdateCachedStates(InResults, false);
+}
+
+bool UpdateCachedStates(const TMap<const FString, FGitState>& InResults, bool bFromGitStatus)
+{
 	if (InResults.Num() == 0)
 	{
 		return false;
@@ -2542,8 +2561,8 @@ bool UpdateCachedStates(const TMap<const FString, FGitState>& InResults)
 		const FGitState& NewState = Pair.Value;
 		if (NewState.FileState != EFileState::Unset)
 		{
-			// Invalid transition
-			if (NewState.FileState == EFileState::Added && !State->IsUnknown() && !State->CanAdd())
+			// A successful add can be a no-op, whereas Git status reports the actual index state.
+			if (!bFromGitStatus && NewState.FileState == EFileState::Added && !State->IsUnknown() && !State->CanAdd())
 			{
 				continue;
 			}

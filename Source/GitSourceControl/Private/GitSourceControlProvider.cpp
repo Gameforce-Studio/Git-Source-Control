@@ -182,8 +182,13 @@ void FGitSourceControlProvider::CheckRepositoryStatus()
 		};
 		if (ConditionalRepoInit())
 		{
-			TUniqueFunction<void()> SuccessFunc = [States, this]()
+			FString InitialCommitId;
+			FString InitialCommitSummary;
+			GitSourceControlUtils::GetCommitInfo(PathToGitBinary, PathToRepositoryRoot, InitialCommitId, InitialCommitSummary);
+			TUniqueFunction<void()> SuccessFunc = [States, InitialCommitId, InitialCommitSummary, this]()
 			{
+				CommitId = InitialCommitId;
+				CommitSummary = InitialCommitSummary;
 				TMap<const FString, FGitState> Results;
 				if (GitSourceControlUtils::CollectNewStates(States, Results))
 				{
@@ -733,7 +738,7 @@ void FGitSourceControlProvider::OutputCommandMessages(const FGitSourceControlCom
 
 void FGitSourceControlProvider::UpdateRepositoryStatus(const class FGitSourceControlCommand& InCommand)
 {
-	// For all operations running UpdateStatus, get Commit information:
+	// Apply commit information gathered by repository-wide refreshes and commit operations.
 	if (!InCommand.CommitId.IsEmpty())
 	{
 		CommitId = InCommand.CommitId;
