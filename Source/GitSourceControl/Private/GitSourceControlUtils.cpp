@@ -1053,38 +1053,118 @@ TArray<FString> GetSourceControlledAssetPaths()
 	};
 }
 
+static bool RunInFileBatches(const TArray<FString>& InFiles, TFunctionRef<bool(const TArray<FString>&)> RunBatch)
+{
+	if (InFiles.Num() <= GitSourceControlConstants::MaxFilesPerBatch)
+	{
+		return RunBatch(InFiles);
+	}
+
+	// Batch files so Git's command line stays within platform limits.
+	bool bResult = true;
+	for (int32 First = 0; First < InFiles.Num(); First += GitSourceControlConstants::MaxFilesPerBatch)
+	{
+		const int32 Count = FMath::Min(GitSourceControlConstants::MaxFilesPerBatch, InFiles.Num() - First);
+		const TArray<FString> FilesInBatch(InFiles.GetData() + First, Count);
+		bResult &= RunBatch(FilesInBatch);
+	}
+	return bResult;
+}
+
 static bool RunCommandBatched(const FString& InCommand, const FString& InPathToGitBinary, const FString& InRepositoryRoot, const TArray<FString>& InParameters,
 				const TArray<FString>& InFiles, TArray<FString>& OutResults, TArray<FString>& OutErrorMessages, const int32 AlternateSuccessCode, const FString& InNativeGitDirectory = FString())
 {
-	bool bResult = true;
-
-	if (InFiles.Num() > GitSourceControlConstants::MaxFilesPerBatch)
+	return RunInFileBatches(InFiles, [&](const TArray<FString>& FilesInBatch)
 	{
-		// Batch files up so we dont exceed command-line limits
-		int32 FileCount = 0;
-		while (FileCount < InFiles.Num())
-		{
-			TArray<FString> FilesInBatch;
-			for (int32 FileIndex = 0; FileCount < InFiles.Num() && FileIndex < GitSourceControlConstants::MaxFilesPerBatch; FileIndex++, FileCount++)
-			{
-				FilesInBatch.Add(InFiles[FileCount]);
-			}
-
-			bResult &= RunCommandInternal(InCommand, InPathToGitBinary, InRepositoryRoot, InParameters, FilesInBatch, OutResults, OutErrorMessages, AlternateSuccessCode, InNativeGitDirectory);
-		}
-	}
-	else
-	{
-		bResult = RunCommandInternal(InCommand, InPathToGitBinary, InRepositoryRoot, InParameters, InFiles, OutResults, OutErrorMessages, AlternateSuccessCode, InNativeGitDirectory);
-	}
-
-	return bResult;
+		return RunCommandInternal(InCommand, InPathToGitBinary, InRepositoryRoot, InParameters, FilesInBatch, OutResults, OutErrorMessages, AlternateSuccessCode, InNativeGitDirectory);
+	});
 }
 
 bool RunCommand(const FString& InCommand, const FString& InPathToGitBinary, const FString& InRepositoryRoot, const TArray<FString>& InParameters,
 				const TArray<FString>& InFiles, TArray<FString>& OutResults, TArray<FString>& OutErrorMessages)
 {
 	return RunCommandBatched(InCommand, InPathToGitBinary, InRepositoryRoot, InParameters, InFiles, OutResults, OutErrorMessages, INDEX_NONE);
+}
+
+static bool IsTransientRestoreError(const FString& Error, const FString& InRepositoryRoot, const TArray<FString>& InFiles)
+{
+	FString PathAndReason = Error;
+	if (!PathAndReason.RemoveFromStart(TEXT("error: unable to unlink old "))
+		&& !PathAndReason.RemoveFromStart(TEXT("error: unable to create file ")))
+	{
+		return false;
+	}
+
+	FString ReportedPath;
+	FString Reason;
+	if (!PathAndReason.Split(TEXT(": "), &ReportedPath, &Reason, ESearchCase::CaseSensitive, ESearchDir::FromEnd))
+	{
+		return false;
+	}
+	if (ReportedPath.StartsWith(TEXT("'")) && ReportedPath.EndsWith(TEXT("'")))
+	{
+		ReportedPath = ReportedPath.Mid(1, ReportedPath.Len() - 2);
+	}
+	const FString AbsolutePath = FPaths::ConvertRelativePathToFull(InRepositoryRoot, ReportedPath);
+	if (!InFiles.ContainsByPredicate([&AbsolutePath](const FString& File) { return FPaths::IsSamePath(File, AbsolutePath); }))
+	{
+		return false;
+	}
+
+	if (Reason == TEXT("Text file busy") || Reason == TEXT("Device or resource busy") || Reason == TEXT("Resource temporarily unavailable"))
+	{
+		return true;
+	}
+
+#if PLATFORM_WINDOWS
+	// Git for Windows can report a sharing violation as EINVAL or EACCES.
+	// Probe without modifying the file so ordinary access denials fail immediately.
+	if (Reason == TEXT("Invalid argument") || Reason == TEXT("Permission denied"))
+	{
+		const FString NativePath = AbsolutePath.Replace(TEXT("/"), TEXT("\\"));
+		const HANDLE Handle = ::CreateFileW(*NativePath, DELETE | FILE_WRITE_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+			nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+		if (Handle == INVALID_HANDLE_VALUE)
+		{
+			const DWORD ErrorCode = ::GetLastError();
+			return ErrorCode == ERROR_SHARING_VIOLATION || ErrorCode == ERROR_LOCK_VIOLATION;
+		}
+		::CloseHandle(Handle);
+	}
+#endif
+	return false;
+}
+
+bool RestoreFilesFromHead(const FString& InPathToGitBinary, const FString& InRepositoryRoot, const TArray<FString>& InFiles,
+	TArray<FString>& OutResults, TArray<FString>& OutErrorMessages)
+{
+	if (InFiles.Num() == 0)
+	{
+		return true;
+	}
+	const TArray<FString> Parameters{TEXT("--quiet"), TEXT("HEAD"), TEXT("--")};
+	return RunInFileBatches(InFiles, [&](const TArray<FString>& FilesInBatch)
+	{
+		constexpr int32 MaxAttempts = 10;
+		TArray<FString> Results;
+		TArray<FString> Errors;
+		for (int32 Attempt = 1; ; ++Attempt)
+		{
+			Results.Reset();
+			Errors.Reset();
+			const bool bRestored = RunCommandInternal(TEXT("--literal-pathspecs checkout"), InPathToGitBinary, InRepositoryRoot, Parameters, FilesInBatch, Results, Errors);
+			if (bRestored || Attempt == MaxAttempts || Errors.Num() == 0 || Errors.ContainsByPredicate([&](const FString& Error)
+			{
+				return !IsTransientRestoreError(Error, InRepositoryRoot, FilesInBatch);
+			}))
+			{
+				OutResults.Append(MoveTemp(Results));
+				OutErrorMessages.Append(MoveTemp(Errors));
+				return bRestored;
+			}
+			FPlatformProcess::Sleep(0.1f);
+		}
+	});
 }
 
 #ifndef GIT_USE_CUSTOM_LFS

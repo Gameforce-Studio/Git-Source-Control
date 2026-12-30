@@ -546,45 +546,6 @@ bool FGitDeleteWorker::UpdateStates() const
 }
 
 
-// Get lists of Missing files (ie "deleted"), Modified files, and "other than Added" Existing files
-void GetMissingVsExistingFiles(const TArray<FString>& InFiles, TArray<FString>& OutMissingFiles, TArray<FString>& OutAllExistingFiles, TArray<FString>& OutOtherThanAddedExistingFiles)
-{
-	FGitSourceControlModule& GitSourceControl = FGitSourceControlModule::Get();
-	FGitSourceControlProvider& Provider = GitSourceControl.GetProvider();
-
-	const TArray<FString> Files = (InFiles.Num() > 0) ? (InFiles) : (Provider.GetFilesInCache());
-
-	TArray<TSharedRef<ISourceControlState, ESPMode::ThreadSafe>> LocalStates;
-	Provider.GetState(Files, LocalStates, EStateCacheUsage::Use);
-	for (const auto& State : LocalStates)
-	{
-		if (FPaths::FileExists(State->GetFilename()))
-		{
-			if (State->IsAdded())
-			{
-				OutAllExistingFiles.Add(State->GetFilename());
-			}
-			else if (State->IsModified())
-			{
-				OutOtherThanAddedExistingFiles.Add(State->GetFilename());
-				OutAllExistingFiles.Add(State->GetFilename());
-			}
-			else if (State->CanRevert()) // for locked but unmodified files
-			{
-				OutOtherThanAddedExistingFiles.Add(State->GetFilename());
-			}
-		}
-		else
-		{
-			// If already queued for deletion, don't try to delete again
-			if (State->IsSourceControlled() && !State->IsDeleted())
-			{
-				OutMissingFiles.Add(State->GetFilename());
-			}
-		}
-	}
-}
-
 FName FGitRevertWorker::GetName() const
 {
 	return "Revert";
@@ -594,13 +555,36 @@ bool FGitRevertWorker::Execute(FGitSourceControlCommand& InCommand)
 {
 	InCommand.bCommandSuccessful = true;
 
-	// Filter files by status
-	TArray<FString> MissingFiles;
-	TArray<FString> AllExistingFiles;
-	TArray<FString> OtherThanAddedExistingFiles;
-	GetMissingVsExistingFiles(InCommand.Files, MissingFiles, AllExistingFiles, OtherThanAddedExistingFiles);
+	const bool bRevertAll = InCommand.Files.Num() == 0;
+	FGitSourceControlProvider& Provider = FGitSourceControlModule::Get().GetProvider();
+	const TArray<FString> Files = bRevertAll ? Provider.GetFilesInCache() : InCommand.Files;
+	TArray<FSourceControlStateRef> LocalStates;
+	Provider.GetState(Files, LocalStates, EStateCacheUsage::Use);
 
-	const bool bRevertAll = InCommand.Files.Num() < 1;
+	TArray<FString> FilesToUnstage;
+	TArray<FString> FilesToRestore;
+	TArray<FString> FilesToUnlock;
+	for (const FSourceControlStateRef& State : LocalStates)
+	{
+		const FString& Filename = State->GetFilename();
+		if (State->IsAdded())
+		{
+			// A newly added file has no version in HEAD. Keep the working copy.
+			FilesToUnstage.Add(Filename);
+			continue;
+		}
+
+		if (State->IsSourceControlled() && (State->CanRevert() || State->IsDeleted() || !FPaths::FileExists(Filename)))
+		{
+			FilesToRestore.Add(Filename);
+		}
+		const auto GitState = StaticCastSharedRef<FGitSourceControlState>(State);
+		if (InCommand.bUsingGitLfsLocking && GitState->State.LockState == ELockState::Locked)
+		{
+			FilesToUnlock.Add(Filename);
+		}
+	}
+
 	if (bRevertAll)
 	{
 		TArray<FString> Parms;
@@ -614,56 +598,25 @@ bool FGitRevertWorker::Execute(FGitSourceControlCommand& InCommand)
 	}
 	else
 	{
-		if (MissingFiles.Num() > 0)
+		if (FilesToUnstage.Num() > 0)
 		{
-			// "Added" files that have been deleted needs to be removed from revision control
-			InCommand.bCommandSuccessful &= GitSourceControlUtils::RunCommand(TEXT("rm"), InCommand.PathToGitBinary, InCommand.PathToRepositoryRoot, FGitSourceControlModule::GetEmptyStringArray(), MissingFiles, InCommand.ResultInfo.InfoMessages, InCommand.ResultInfo.ErrorMessages);
+			InCommand.bCommandSuccessful &= GitSourceControlUtils::RunCommand(TEXT("--literal-pathspecs reset"), InCommand.PathToGitBinary,
+				InCommand.PathToRepositoryRoot, {TEXT("--")}, FilesToUnstage, InCommand.ResultInfo.InfoMessages, InCommand.ResultInfo.ErrorMessages);
 		}
-		if (AllExistingFiles.Num() > 0)
-		{
-			// reset and revert any changes already added to the index
-			InCommand.bCommandSuccessful &= GitSourceControlUtils::RunCommand(TEXT("reset"), InCommand.PathToGitBinary, InCommand.PathToRepositoryRoot, FGitSourceControlModule::GetEmptyStringArray(), AllExistingFiles, InCommand.ResultInfo.InfoMessages, InCommand.ResultInfo.ErrorMessages);
-			InCommand.bCommandSuccessful &= GitSourceControlUtils::RunCommand(TEXT("checkout"), InCommand.PathToGitBinary, InCommand.PathToRepositoryRoot, FGitSourceControlModule::GetEmptyStringArray(), AllExistingFiles, InCommand.ResultInfo.InfoMessages, InCommand.ResultInfo.ErrorMessages);
-		}
-		if (OtherThanAddedExistingFiles.Num() > 0)
-		{
-			// revert any changes in working copy (this would fails if the asset was in "Added" state, since after "reset" it is now "untracked")
-			// may need to try a few times due to file locks from prior operations
-			bool CheckoutSuccess = false;
-			int32 Attempts = 10;
-			FGitSourceControlResultInfo CheckoutResult;
-			while( Attempts-- > 0 )
-			{
-				CheckoutResult.InfoMessages.Reset();
-				CheckoutResult.ErrorMessages.Reset();
-				CheckoutSuccess = GitSourceControlUtils::RunCommand(TEXT("checkout"), InCommand.PathToGitBinary, InCommand.PathToRepositoryRoot, FGitSourceControlModule::GetEmptyStringArray(), OtherThanAddedExistingFiles, CheckoutResult.InfoMessages, CheckoutResult.ErrorMessages);
-				if (CheckoutSuccess)
-				{
-					break;
-				}
-
-				FPlatformProcess::Sleep(0.1f);
-			}
-			
-			InCommand.ResultInfo.Append(CheckoutResult);
-			InCommand.bCommandSuccessful &= CheckoutSuccess;
-		}
+		InCommand.bCommandSuccessful &= GitSourceControlUtils::RestoreFilesFromHead(InCommand.PathToGitBinary, InCommand.PathToRepositoryRoot,
+			FilesToRestore, InCommand.ResultInfo.InfoMessages, InCommand.ResultInfo.ErrorMessages);
 	}
 
-	if (InCommand.bUsingGitLfsLocking)
+	if (InCommand.bCommandSuccessful && FilesToUnlock.Num() > 0)
 	{
-		// unlock files: execute the LFS command on relative filenames
-		// (unlock only locked files, that is, not Added files)
-		TArray<FString> LockedFiles;
-		GitSourceControlUtils::GetLockedFiles(OtherThanAddedExistingFiles, LockedFiles);
-		if (LockedFiles.Num() > 0)
+		const TArray<FString> RelativeFiles = GitSourceControlUtils::RelativeFilenames(FilesToUnlock, InCommand.PathToGitRoot);
+		if (RelativeFiles.Num() > 0)
 		{
-			const TArray<FString>& RelativeFiles = GitSourceControlUtils::RelativeFilenames(LockedFiles, InCommand.PathToGitRoot);
-			InCommand.bCommandSuccessful &= GitSourceControlUtils::RunLFSCommand(TEXT("unlock"), InCommand.PathToGitRoot, InCommand.PathToGitBinary, FGitSourceControlModule::GetEmptyStringArray(), RelativeFiles,
+			InCommand.bCommandSuccessful = GitSourceControlUtils::RunLFSCommand(TEXT("unlock"), InCommand.PathToGitRoot, InCommand.PathToGitBinary, FGitSourceControlModule::GetEmptyStringArray(), RelativeFiles,
 																				 InCommand.ResultInfo.InfoMessages, InCommand.ResultInfo.ErrorMessages);
 			if (InCommand.bCommandSuccessful)
 			{
-				for (const auto& File : LockedFiles)
+				for (const FString& File : FilesToUnlock)
 				{
 					FGitLockedFilesCache::RemoveLockedFile(File);
 				}
@@ -674,11 +627,14 @@ bool FGitRevertWorker::Execute(FGitSourceControlCommand& InCommand)
 	// If no files were specified (full revert), refresh all relevant files instead of the specified files (which is an empty list in full revert)
 	// This is required so that files that were "Marked for add" have their status updated after a full revert.
 	TArray<FString> FilesToUpdate = InCommand.Files;
-	if (InCommand.Files.Num() <= 0)
+	if (bRevertAll)
 	{
-		for (const auto& File : MissingFiles) FilesToUpdate.Add(File);
-		for (const auto& File : AllExistingFiles) FilesToUpdate.Add(File);
-		for (const auto& File : OtherThanAddedExistingFiles) FilesToUpdate.Add(File);
+		FilesToUpdate.Append(FilesToUnstage);
+		FilesToUpdate.Append(FilesToRestore);
+		for (const FString& File : FilesToUnlock)
+		{
+			FilesToUpdate.AddUnique(File);
+		}
 	}
 
 	// now update the status of our files
